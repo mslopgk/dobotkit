@@ -87,3 +87,106 @@ def test_exit_swallows_disconnect_error_without_masking():
     arm = MagicianLite(port="COM8", auto_connect=False, _client=Boom())
     with arm:
         pass  # no exception should propagate from __exit__
+
+
+# ---------------------------------------------------------------------------
+# 큐 비우기 (2026-11-01) — "집게가 작동 안 함" 의 정체
+#
+# move_to/suck/grip 은 모두 **큐에 넣고 바로 반환**한다(home 만 예외). 그래서
+#   팔.grip(True); 팔.grip(False); 팔.pump_off()
+# 같은 코드가 큐만 채우고 끝나 버리고, 뒷정리가 queue_stop() 으로 큐를 끊으면
+# 집게가 아예 움직이지 않는다. 아래 테스트가 그 회귀를 막는다.
+# ---------------------------------------------------------------------------
+
+def test_pump_off_waits_for_queued_commands_by_default():
+    """pump_off() 는 앞에 넣은 동작이 끝난 뒤에 펌프를 끈다."""
+    c = FakeClient(results={
+        "Magician.SetEndEffectorGripper": {"queuedCmdIndex": 7},
+        # 처음엔 아직 5번째를 실행 중 → 그 다음엔 7번까지 끝났다고 답한다.
+        "Magician.GetQueuedCmdCurrentIndex": [{"queuedCmdIndex": 5}, {"queuedCmdIndex": 7}],
+    })
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.grip(True)
+    arm.pump_off()
+    methods = c.methods_called()
+    assert "Magician.GetQueuedCmdCurrentIndex" in methods, "큐를 기다리지 않았다"
+    # 펌프 끄기는 큐를 확인한 **뒤에** 나가야 한다.
+    assert methods.index("Magician.GetQueuedCmdCurrentIndex") < methods.index(
+        "Magician.SetEndEffectorSuctionCup"
+    ) or "Magician.SetEndEffectorSuctionCup" not in methods
+
+
+def test_pump_off_wait_false_cuts_immediately():
+    """비상정지 경로는 기다리면 안 된다 — 정지 버튼이 먹지 않게 된다."""
+    c = FakeClient(results={"Magician.SetEndEffectorGripper": {"queuedCmdIndex": 7}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.grip(True)
+    arm.pump_off(wait=False)
+    assert "Magician.GetQueuedCmdCurrentIndex" not in c.methods_called()
+
+
+def test_grip_wait_true_drains_queue():
+    c = FakeClient(results={
+        "Magician.SetEndEffectorGripper": {"queuedCmdIndex": 3},
+        "Magician.GetQueuedCmdCurrentIndex": {"queuedCmdIndex": 3},
+    })
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.grip(True, wait=True)
+    assert "Magician.GetQueuedCmdCurrentIndex" in c.methods_called()
+
+
+def test_exit_drains_before_queue_stop_on_success():
+    """정상 종료면 큐를 비우고 나서 멈춘다(안 그러면 마지막 동작이 잘린다)."""
+    c = FakeClient(results={
+        "Magician.SetPTPCmd": {"queuedCmdIndex": 4},
+        "Magician.GetQueuedCmdCurrentIndex": {"queuedCmdIndex": 4},
+    })
+    with MagicianLite(port="COM8", auto_connect=False, _client=c) as arm:
+        arm.move_to(200, 0, 40)
+    methods = c.methods_called()
+    assert "Magician.GetQueuedCmdCurrentIndex" in methods
+    assert methods.index("Magician.GetQueuedCmdCurrentIndex") < methods.index(
+        "Magician.QueuedCmdStop"
+    )
+
+
+def test_exit_on_exception_does_not_wait():
+    """예외로 빠져나갈 때는 기다리지 않고 바로 멈춘다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 4}})
+    try:
+        with MagicianLite(port="COM8", auto_connect=False, _client=c) as arm:
+            arm.move_to(200, 0, 40)
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert "Magician.GetQueuedCmdCurrentIndex" not in c.methods_called()
+
+
+def test_wait_returns_true_when_nothing_queued():
+    c = FakeClient()
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    assert arm.wait() is True
+    assert "Magician.GetQueuedCmdCurrentIndex" not in c.methods_called()
+
+
+def test_wait_times_out_without_hanging():
+    c = FakeClient(results={
+        "Magician.SetPTPCmd": {"queuedCmdIndex": 9},
+        "Magician.GetQueuedCmdCurrentIndex": {"queuedCmdIndex": 1},   # 영원히 1
+    })
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(1, 2, 3)
+    assert arm.wait(timeout=0.2) is False
+
+
+def test_auto_port_prefers_the_arm_not_the_first_entry():
+    """교실 PC 에 여러 장치가 꽂혀 있어도 팔을 고른다."""
+    # FakeClient 의 results 는 2개 이상 리스트를 "한 번에 하나씩" 꺼내므로,
+    # 목록 자체를 돌려주려면 기본 result 를 쓴다.
+    c = FakeClient(result=[
+        {"portName": "COM3", "deviceName": "MagicBox"},
+        {"portName": "COM9", "deviceName": "MagicianLite"},
+    ])
+    arm = MagicianLite(port="auto", auto_connect=False, _client=c)
+    arm.connect()
+    assert arm.cmds.port_name == "COM9"

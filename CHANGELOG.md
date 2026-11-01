@@ -5,6 +5,46 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-01
+
+### Fixed
+
+- **큐에 넣은 동작이 잘려 나가는 문제 — "집게가 작동 안 함" 의 정체.**
+  `move_to` / `suck` / `grip` 은 모두 명령을 모션 큐에 넣고 **즉시 반환**한다
+  (`home` 만 예외로 기다렸다). 그래서
+
+  ```python
+  팔.grip(True)
+  팔.grip(False)
+  팔.pump_off()
+  ```
+
+  같은 코드는 세 명령이 큐에 들어간 채 스크립트가 끝나고, 뒷정리(`__exit__` →
+  `queue_stop()`, `disconnect()` → `pump_off(queued=False)`)가 아직 실행되지 않은
+  동작을 **잘라 먹었다**. 집게가 아예 움직이지 않는 것처럼 보였다.
+  0.2.0 의 `pump_off()` 문서가 "큐에 올라가 pending suck/grip 뒤에 실행된다"고
+  적어 둔 것과 실제 동작이 어긋나 있었다.
+
+  - `MagicianLite.pump_off(*, wait=True)` — 기본값이 **큐가 빌 때까지 기다린 뒤**
+    펌프를 끈다. 수업 코드는 모두 `pump_off()` 로 끝나므로, 학생 코드를 한 글자도
+    고치지 않고 이 부류의 버그가 사라진다. 비상정지처럼 즉시 멈춰야 하는 경로는
+    `pump_off(wait=False)`.
+  - `MagicianLite.wait(timeout=30.0)` / `ArmCommands.wait_until_idle()` — 큐에 넣은
+    동작이 실제로 실행될 때까지 기다린다(타임아웃이 있어 영원히 매달리지 않는다).
+  - `suck(on, *, wait=False)` · `grip(on, *, wait=False)` — 필요할 때 명시적으로 기다릴 수 있다.
+  - `__exit__` 은 **정상 종료일 때만** 큐를 비운 뒤 멈춘다. 예외로 빠져나갈 때는
+    기다리지 않고 즉시 멈춘다(그게 안전하다).
+
+- **`port="auto"` 가 아무 포트나 집던 문제.** `search()` 결과의 `ports[0]` 을 그냥
+  썼다. 교실 PC 에는 팔 외에 Magic Box · Magician Go 같은 장치가 함께 꽂혀 있어서
+  첫 번째가 팔이 아니면 엉뚱한 포트로 연결을 시도했다. 이제 장치 이름으로
+  Magician(Lite) 을 먼저 고르고, 가릴 수 없을 때만 예전처럼 첫 번째를 쓴다.
+
+### Internal
+
+- `_Base._call()` 이 응답의 `queuedCmdIndex` 를 한곳에서 추적한다(`_last_queued`).
+  `wait_until_idle()` 이 `GetQueuedCmdCurrentIndex` 와 비교하는 기준값이다.
+
 ## [0.2.0] - 2026-07-24
 
 ### Added

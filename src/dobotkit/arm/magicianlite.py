@@ -89,7 +89,7 @@ class MagicianLite:
             ports = self.cmds.search() or []
             if not ports:
                 raise DobotConnectionError("no Dobot ports found via DobotLink")
-            self.cmds.port_name = ports[0]["portName"]
+            self.cmds.port_name = _pick_port(ports)
         self.cmds.connect()
         self.cmds.queue_clear()
         self.cmds.queue_start()
@@ -115,7 +115,19 @@ class MagicianLite:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        """Stop the queue and disconnect, always; never suppress an exception."""
+        """Stop the queue and disconnect, always; never suppress an exception.
+
+        정상 종료(예외 없음)면 **큐가 비기를 먼저 기다린다.** 그러지 않으면
+        ``queue_stop()`` 이 아직 실행되지 않은 동작을 잘라 먹는다 — ``with`` 블록
+        마지막 줄의 집게/펌프 동작이 "안 되는" 것처럼 보였던 원인이다.
+        예외로 빠져나갈 때는 기다리지 않고 바로 멈춘다(그게 안전하다).
+        """
+        failed = any(e is not None for e in exc)
+        if not failed:
+            try:
+                self.wait()
+            except Exception:  # pragma: no cover - teardown must not mask body errors
+                pass
         try:
             self.cmds.queue_stop()
         except Exception:  # pragma: no cover - teardown must not mask body errors
@@ -124,6 +136,16 @@ class MagicianLite:
             self.disconnect()
         except Exception:  # pragma: no cover - teardown must not mask body errors
             pass
+
+    # -- queue ---------------------------------------------------------------
+
+    def wait(self, timeout: float = 30.0) -> bool:
+        """큐에 넣은 동작이 **실제로 다 끝날 때까지** 기다린다. 다 됐으면 True.
+
+        ``move_to``/``suck``/``grip`` 은 기본적으로 큐에 넣고 바로 돌아온다
+        (``home`` 만 예외). 다음 줄로 넘어가기 전에 꼭 끝나 있어야 하면 이걸 부른다.
+        """
+        return self.cmds.wait_until_idle(timeout=timeout)
 
     # -- pose / speed ------------------------------------------------------
 
@@ -173,22 +195,41 @@ class MagicianLite:
 
     # -- effector aliases --------------------------------------------------
 
-    def suck(self, on: bool) -> Optional[int]:
-        """Turn the suction cup on (grab) or off (release)."""
-        return self.effector.suck(bool(on))
+    def suck(self, on: bool, *, wait: bool = False) -> Optional[int]:
+        """Turn the suction cup on (grab) or off (release).
 
-    def grip(self, on: bool) -> Optional[int]:
-        """Close the gripper (``on=True``) or open it."""
-        return self.effector.grip(bool(on))
+        ``wait=True`` 면 이 동작이 실제로 끝날 때까지 기다린다(기본은 큐에만 넣는다).
+        """
+        idx = self.effector.suck(bool(on))
+        if wait:
+            self.wait()
+        return idx
 
-    def pump_off(self) -> None:
+    def grip(self, on: bool, *, wait: bool = False) -> Optional[int]:
+        """Close the gripper (``on=True``) or open it.
+
+        ``wait=True`` 면 집게가 실제로 다 움직일 때까지 기다린다.
+        """
+        idx = self.effector.grip(bool(on))
+        if wait:
+            self.wait()
+        return idx
+
+    def pump_off(self, *, wait: bool = True) -> None:
         """Stop the air pump so it goes quiet (see :meth:`EffectorGroup.pump_off`).
 
         ``suck(False)``/``grip(False)`` release the object but leave the pump
-        running; call this to power the pump down. Runs on the motion queue so
-        it sequences after any pending ``suck``/``grip``. (Disconnecting stops
-        the pump automatically.)
+        running; call this to power the pump down.
+
+        **``wait=True`` (default) 는 앞의 동작이 다 끝날 때까지 기다린 뒤 끈다.**
+        수업 코드는 모두 ``팔.pump_off()`` 로 끝나므로, 여기서 기다려 주면
+        "집게를 한 번 열고 닫는" 코드가 큐만 채우고 끝나 버리는 일이 없어진다
+        (2026-11-01 실측 — 이게 "그리퍼가 작동 안 함"의 정체였다).
+
+        비상정지처럼 **당장** 멈춰야 할 때는 ``wait=False`` 로 부른다.
         """
+        if wait:
+            self.wait()
         self.effector.pump_off()
 
     # -- pick and place --------------------------------------------------------
@@ -220,3 +261,23 @@ class MagicianLite:
         self.cmds.set_suction_cup(True, False)
         self.cmds.set_wait_cmd(settle_ms)
         self.cmds.set_ptp_cmd(m, dx, dy, z_safe, 0, wait_finish=True)
+
+
+def _pick_port(ports: list) -> str:
+    """DobotLink 가 찾아 준 포트 목록에서 **팔로 보이는 것**을 고른다.
+
+    예전에는 ``ports[0]`` 을 그냥 집었다. 교실 PC 에는 팔 말고도 Magic Box·
+    Magician Go 같은 장치가 같이 꽂혀 있어서, 첫 번째가 팔이 아니면 엉뚱한
+    포트로 연결을 시도했다(2026-11-01). 이름으로 먼저 걸러 보고, 못 가리면
+    예전처럼 첫 번째를 쓴다.
+    """
+    def text(p: dict) -> str:
+        return " ".join(
+            str(p.get(k, "")) for k in ("deviceName", "deviceType", "productName", "description")
+        ).lower()
+
+    for want in ("magicianlite", "magician lite", "magician"):
+        for p in ports:
+            if want in text(p):
+                return p["portName"]
+    return ports[0]["portName"]
