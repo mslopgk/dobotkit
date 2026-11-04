@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-11-05
+
+### Fixed
+
+- **`home()` 이 홈 설정을 매번 덮어쓰던 문제.** x/y/z/r 기본값이 `200, 0, 0, 0` 이라
+  `home()` 을 부를 때마다 `SetHOMEParams` 로 홈을 그 좌표로 다시 썼다. 그래서 선생님이
+  코디니에서 초기 위치를 따로 지정해도 **수업 중 첫 `home()` 한 번에 풀렸다**
+  (현장 메모 2026-11-01: "초기 위치를 특정 좌표로 재지정하려 했으나 설정이 유지되지 않고 풀림.
+  두봇 키트가 시작 시 공장 초기 위치를 강제 호출하는 것으로 추정").
+
+  - 좌표를 **하나도 주지 않으면** 홈 설정을 건드리지 않고 원점복귀만 한다 →
+    컨트롤러에 저장된(선생님이 지정한) 홈이 그대로 유지된다.
+  - 좌표를 주면 그때만 홈을 바꾼다. 값은 컨트롤러에 남아 다음 `home()` 부터 적용된다.
+
+### Added
+
+- **`MagicianLite.set_home(x=None, y=None, z=None, r=None)`** — 원점복귀가 찾아갈 홈
+  좌표를 바꾼다. 주지 않은 축은 **지금 자리 값**으로 채운다(0 으로 덮이지 않게).
+  공장 기본값으로 되돌리려면 `set_home(200, 0, 0, 0)`.
+
 ## [0.2.1] - 2026-11-01
 
 ### Fixed

@@ -161,15 +161,61 @@ class MagicianLite:
     # -- homing --------------------------------------------------------------
 
     def home(
-        self, x: float = 200, y: float = 0, z: float = 0, r: float = 0, *, wait: bool = True
+        self,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        z: Optional[float] = None,
+        r: Optional[float] = None,
+        *,
+        wait: bool = True,
     ) -> Optional[int]:
-        """Run the homing routine, targeting the given pose.
+        """Run the homing routine. **좌표를 주지 않으면 컨트롤러에 저장된 홈을 쓴다.**
 
-        When ``wait`` is True (default), ``isWaitForFinish=true`` is sent so
-        DobotLink itself blocks until homing physically completes.
+        왜 바뀌었나 (2026-11-01 현장 보고 · 0.2.2)
+        -----------------------------------------
+        예전에는 x/y/z/r 기본값이 ``200, 0, 0, 0`` 이어서 ``home()`` 을 부를 때마다
+        **``SetHOMEParams`` 로 홈을 그 좌표로 덮어썼다.** 그래서 선생님이 코디니에서
+        초기 위치를 따로 지정해도 수업 중 첫 ``home()`` 한 번에 풀려 버렸다
+        ("초기 위치를 특정 좌표로 재지정하려 했으나 설정이 유지되지 않고 풀림").
+
+        지금은 좌표를 **하나도 주지 않으면 홈 설정을 건드리지 않고** 원점복귀만 한다.
+        일부만 주면 나머지는 지금 저장된 값을 그대로 둔다(그 축만 바꾼다).
+        홈 자체를 바꾸려면 :meth:`set_home` 을 쓰거나 좌표를 넘겨라 — 그 값은
+        컨트롤러에 남으므로 다음 ``home()`` 부터 적용된다.
+
+        ``wait`` 가 True(기본)면 ``isWaitForFinish=true`` 를 보내 DobotLink 가
+        원점복귀가 물리적으로 끝날 때까지 막는다.
         """
-        self.cmds.set_home_params(x, y, z, r, queued=True)
+        if any(v is not None for v in (x, y, z, r)):
+            self.set_home(x, y, z, r)
         return self.cmds.set_home_cmd(queued=True, wait_finish=wait)
+
+    def set_home(
+        self,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        z: Optional[float] = None,
+        r: Optional[float] = None,
+    ) -> None:
+        """원점복귀가 찾아갈 **홈 좌표를 바꾼다**(컨트롤러에 저장된다).
+
+        주지 않은 축은 지금 자리 값을 그대로 쓴다. 되돌리려면 공장 기본값
+        ``set_home(200, 0, 0, 0)`` 을 넣으면 된다.
+        """
+        if None in (x, y, z, r):
+            # 빠진 축은 지금 자리에서 읽어 채운다 — 그러지 않으면 0 으로 덮여 버린다.
+            cur = {}
+            try:
+                pose = self.get_pose() or {}
+                if isinstance(pose, dict):
+                    cur = pose
+            except Exception:  # pragma: no cover - 자리를 못 읽으면 공장 기본값으로 채운다
+                cur = {}
+            x = x if x is not None else float(cur.get("x", 200))
+            y = y if y is not None else float(cur.get("y", 0))
+            z = z if z is not None else float(cur.get("z", 0))
+            r = r if r is not None else float(cur.get("r", 0))
+        self.cmds.set_home_params(x, y, z, r, queued=True)
 
     # -- moves -----------------------------------------------------------------
 

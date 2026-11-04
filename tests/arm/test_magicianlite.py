@@ -26,18 +26,43 @@ def test_move_to_wait_sends_is_wait_for_finish():
     assert "Magician.GetQueuedCmdCurrentIndex" not in c.methods_called()
 
 
-def test_home_always_queues_params_and_cmd_even_without_wait():
-    """home()'s SetHOMEParams/SetHOMECmd must be isQueued=True regardless of `wait`."""
-    c = FakeClient(results={
-        "Magician.SetHOMECmd": {"queuedCmdIndex": 1},
-    })
+def test_home_without_coords_does_not_overwrite_stored_home():
+    """★ 좌표를 안 주면 홈 설정을 **건드리지 않는다** (2026-11-01 현장 보고 · 0.2.2).
+
+    예전에는 x/y/z/r 기본값이 200,0,0,0 이어서 home() 을 부를 때마다 SetHOMEParams 로
+    홈을 덮어썼다. 그래서 선생님이 코디니에서 지정한 초기 위치가 수업 중 첫 home()
+    한 번에 풀렸다("설정이 유지되지 않고 풀림").
+    """
+    c = FakeClient(results={"Magician.SetHOMECmd": {"queuedCmdIndex": 1}})
     arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
     arm.home(wait=False)
-    _, params_call = c.find_call("Magician.SetHOMEParams")
+    assert c.find_call("Magician.SetHOMEParams") is None, "홈 설정을 덮어썼다"
     _, cmd_call = c.find_call("Magician.SetHOMECmd")
-    assert params_call["isQueued"] is True
     assert cmd_call["isQueued"] is True
     assert cmd_call["isWaitForFinish"] is False
+
+
+def test_home_with_coords_sets_home_then_homes():
+    """좌표를 주면 그때는 홈을 바꾼다 — 순서도 params → cmd 여야 한다."""
+    c = FakeClient(results={"Magician.SetHOMECmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.home(180, 10, 20, 0, wait=True)
+    _, params_call = c.find_call("Magician.SetHOMEParams")
+    assert (params_call["x"], params_call["y"], params_call["z"]) == (180, 10, 20)
+    assert params_call["isQueued"] is True
+    methods = c.methods_called()
+    assert methods.index("Magician.SetHOMEParams") < methods.index("Magician.SetHOMECmd")
+    _, cmd_call = c.find_call("Magician.SetHOMECmd")
+    assert cmd_call["isWaitForFinish"] is True
+
+
+def test_set_home_fills_missing_axes_from_current_pose():
+    """일부 축만 주면 나머지는 **지금 자리**로 채운다 — 0 으로 덮이면 안 된다."""
+    c = FakeClient(results={"Magician.GetPose": {"x": 150, "y": 40, "z": 30, "r": 5}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.set_home(z=60)
+    _, p = c.find_call("Magician.SetHOMEParams")
+    assert (p["x"], p["y"], p["z"], p["r"]) == (150, 40, 60, 5)
 
 
 def test_context_manager_disconnects():
