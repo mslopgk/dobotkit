@@ -10,11 +10,11 @@ pick-and-place -- plus the effector/sensor/IO
 
 Design highlights
 ------------------
-* **Queued motion.** Motion commands are always queued on-device;
-  ``connect()`` clears and starts the queue so anything sent afterwards
-  actually executes. ``wait=True`` sends ``isWaitForFinish=true`` (matching
-  DobotLab) so DobotLink itself blocks until the move physically completes --
-  there is no client-side polling.
+* **기본으로 기다린다 (0.2.3~).** ``move_to``/``move_relative``/``suck``/``grip``/``servo``
+  는 그 줄에서 동작이 끝난 뒤 반환한다 — 블록 순서 = 실행 순서. 이동은
+  ``isWaitForFinish=true`` + ``timeout`` 으로 DobotLink 가 막고, 흡착·집게는 큐가 빈 뒤
+  ``settle`` 초 머문다. ``wait=False`` 면 예전처럼 큐에만 넣고 바로 반환(연속 경로용).
+  ``set_speed``/``disconnect``/``pump_off(wait=False)`` 는 즉시 — 정지가 바로 먹어야 한다.
 * **Safe teardown.** Used as a context manager, ``__exit__`` always stops
   the queue and disconnects -- even if the ``with`` body raised -- and
   never suppresses the original exception.
@@ -23,14 +23,27 @@ Design highlights
 """
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+import sys
+import time
+import warnings
+from typing import Any, List, Optional, Tuple
 
+from dobotkit.arm.alarms import Alarm, decode_alarms
 from dobotkit.arm.commands import ArmCommands
 from dobotkit.arm.groups import EffectorGroup, IOGroup, SensorGroup
 from dobotkit.enums import PTPMode
-from dobotkit.exceptions import DobotConnectionError
+from dobotkit.exceptions import DobotAlarmError, DobotConnectionError, DobotValueError
 
 __all__ = ["MagicianLite"]
+
+# 흡착·집게를 켜고/끈 뒤 큐 안에서 머무는 시간(초). 공기 압력이 차고 빠질 시간.
+# pick_and_place 의 settle_ms=200 보다 넉넉히 — 학생 코드는 잡자마자 바로 든다.
+EFFECTOR_SETTLE = 0.5
+
+# 공장 기본 절대 속도(전원 투입 직후 GetPTPCoordinateParams/GetPTPJointParams 실측값).
+_XYZ_VEL, _XYZ_ACC, _R_VEL, _R_ACC = 300, 400, 200, 200
+_JOINT_VEL = [300, 300, 300, 200]
+_JOINT_ACC = [400, 400, 400, 200]
 
 # A 3-component Cartesian waypoint (x, y, z).
 Point = Tuple[float, float, float]
@@ -47,6 +60,8 @@ class MagicianLite:
         ws_port: int = 9090,
         timeout: float = 10.0,
         auto_connect: bool = True,
+        auto_clear_alarms: bool = True,
+        speed: Optional[float] = 50,
         _client: Optional[Any] = None,
     ) -> None:
         """Create a MagicianLite.
@@ -62,6 +77,14 @@ class MagicianLite:
                 response.
             auto_connect: When ``True`` (default), :meth:`connect` is called
                 during construction.
+            speed: 연결할 때 맞출 이동 속도(%, 1~100, 기본 50). 컨트롤러는 속도를
+                전원이 꺼질 때까지 기억하므로, 이걸 안 하면 직전에 DobotLab·Robot 탭이
+                남긴 속도로 움직인다. ``None`` 이면 컨트롤러 값을 그대로 둔다.
+            auto_clear_alarms: ``True``(기본)면 **경보가 뜨면 알아서 해제**한다 —
+                모션 명령(home/move_to/move_relative/pick_and_place)을 보내기 직전과
+                ``wait=True`` 이동이 끝난 직후에 경보를 확인해, 풀 수 있는 경보면
+                :meth:`clear_alarms` 를 부르고 stderr 에 한 줄 알린다. 소프트웨어로
+                안 풀리는 경보(과열 등)는 같은 경보당 한 번만 알린다.
             _client: Test/advanced seam -- inject a ready (or fake)
                 DobotLink client instead of opening a real
                 :class:`~dobotkit.link.DobotLinkClient`.
@@ -73,6 +96,10 @@ class MagicianLite:
             _client = DobotLinkClient(host=host, port=ws_port, timeout=timeout).connect()
         self._client = _client
         self._port = port
+        self.auto_clear_alarms = bool(auto_clear_alarms)
+        self._speed = speed
+        self._alarm_settle = 0.3       # 해제 뒤 되읽기까지 기다리는 시간(초)
+        self._reported: set = set()    # 이미 알린 '안 풀리는' 경보 코드
         self.cmds = ArmCommands(_client, port if port != "auto" else "")
         self.effector = EffectorGroup(self.cmds)
         self.sensors = SensorGroup(self.cmds)
@@ -93,6 +120,19 @@ class MagicianLite:
         self.cmds.connect()
         self.cmds.queue_clear()
         self.cmds.queue_start()
+        if self._speed is not None:
+            self.set_speed(self._speed)
+        # 경보가 이미 걸려 있으면 모션이 조용히 무시된다 — 연결 시점에 바로 처리한다.
+        if self.auto_clear_alarms:
+            self._auto_clear()
+            return
+        try:
+            active = self.alarms()
+        except Exception:  # pragma: no cover - 점검 실패가 연결을 막으면 안 된다
+            active = []
+        if active:
+            warnings.warn(_alarm_report("팔에 경보가 걸려 있어 움직이지 않을 수 있습니다", active),
+                          RuntimeWarning, stacklevel=2)
 
     def disconnect(self) -> None:
         """Turn the pump off, disconnect the arm, and (if owned) close the client.
@@ -147,16 +187,135 @@ class MagicianLite:
         """
         return self.cmds.wait_until_idle(timeout=timeout)
 
+    # -- alarms --------------------------------------------------------------
+
+    def alarms(self) -> List[Alarm]:
+        """지금 걸려 있는 경보 목록. 비어 있으면 정상.
+
+        과열(99) 같은 경보는 **모션 명령을 조용히 무시시킨다**(성공을 반환하는데 팔이 안 움직임).
+        각 항목은 ``print`` 하면 ``[99] 과열 경보 → 팔 전원을 껐다 켜세요`` 처럼 나온다.
+        """
+        return decode_alarms(self.cmds.get_alarms_state())
+
+    def clear_alarms(self, *, settle: float = 0.3, clear_queue: bool = False) -> bool:
+        """경보를 해제한다. 다 풀렸으면 ``True``, 남은 게 있으면 ``False`` + 경고.
+
+        ``ClearAllAlarmsState``(DobotLab '경보 해제' 버튼과 같음)를 보내고 ``settle`` 초 뒤
+        다시 읽어 확인한다. **큐는 기본으로 건드리지 않는다** — ``QueuedCmdClear`` 는 장치
+        전역이라, 같은 팔을 쓰는 다른 프로그램(BlockPy Robot 탭 브리지 등)의 남은 동작까지
+        지워 버린다. 실측(2026-11-24): 큐를 비우지 않아도 해제 뒤 이동이 정상 재개된다.
+        큐에 쌓인 동작을 버리고 싶을 때만 ``clear_queue=True``.
+
+        안 풀리는 경우(경고 메시지에 대처가 나온다):
+
+        * 축 한계·스텝 손실 — 한계에 걸린 자리에 그대로 있으면 곧바로 다시 걸린다.
+          팔을 작업 범위 안쪽으로 옮긴 뒤 다시 부른다.
+        * 과열(99)·파일시스템 — 소프트웨어로 안 풀린다. 팔 전원을 껐다 켠다.
+        """
+        remaining = self._clear(settle, clear_queue)
+        if remaining:
+            warnings.warn(_alarm_report("경보가 해제되지 않았습니다", remaining),
+                          RuntimeWarning, stacklevel=2)
+            return False
+        return True
+
+    def _clear(self, settle: float, clear_queue: bool = False) -> List[Alarm]:
+        """해제 → (선택) 큐 비우고 재시작 → ``settle`` 초 뒤 되읽기. 남은 경보를 돌려준다."""
+        self.cmds.clear_all_alarms_state()
+        if clear_queue:
+            self.cmds.queue_clear()
+            self.cmds.queue_start()
+            self.cmds._last_queued = 0  # 비운 큐를 wait() 가 하염없이 기다리지 않게
+        if settle > 0:
+            time.sleep(settle)
+        return self.alarms()
+
+    def _auto_clear(self) -> None:
+        """auto_clear_alarms 의 본체. **어떤 실패도 모션을 막지 않는다**(점검은 덤이다)."""
+        if not self.auto_clear_alarms:
+            return
+        try:
+            active = self.alarms()
+            if not active:
+                self._reported.clear()
+                return
+            if all(a.action == "restart" for a in active):
+                remaining = active        # 풀 수 없는 것만 있으면 해제를 반복하지 않는다
+            else:
+                remaining = self._clear(self._alarm_settle)
+                cleared = [a for a in active if a.code not in {r.code for r in remaining}]
+                if cleared:
+                    _say("경보를 자동 해제했습니다: "
+                         + ", ".join(f"[{a.code}] {a.message}" for a in cleared))
+            new = [a for a in remaining if a.code not in self._reported]
+            if new:
+                self._reported.update(a.code for a in new)
+                _say(_alarm_report("경보가 자동으로 풀리지 않습니다", new))
+        except Exception:  # pragma: no cover - 점검 실패는 조용히 넘어간다
+            pass
+
+    def check_alarms(self) -> None:
+        """경보가 걸려 있으면 :class:`~dobotkit.exceptions.DobotAlarmError` 를 던진다.
+
+        "명령은 성공했는데 팔이 안 움직이는" 상황을 예외로 바꿔 잡고 싶을 때 쓴다.
+        """
+        active = self.alarms()
+        if active:
+            raise DobotAlarmError([a.code for a in active],
+                                  _alarm_report("팔에 경보가 걸려 있습니다", active))
+
     # -- pose / speed ------------------------------------------------------
 
     def get_pose(self) -> Any:
         """Read the current Cartesian + joint pose."""
         return self.cmds.get_pose()
 
-    def set_speed(self, velocity: float, acceleration: float) -> None:
-        """Set the PTP velocity / acceleration for Cartesian moves."""
-        self.cmds.set_ptp_common_params(velocity, acceleration)
-        self.cmds.set_ptp_coordinate_params(velocity, acceleration)
+    def set_speed(self, percent: Optional[float] = None, acceleration: Optional[float] = None,
+                  *, velocity: Optional[float] = None) -> None:
+        """이동 속도를 **최대 속도의 percent%** 로 맞춘다(1~100). 가속도는 따로 줄 수 있다.
+
+        100% = 직선 이동 약 300mm/s. 50% 면 약 150mm/s.
+
+        Lite 의 실제 속도는 세 값의 곱이다(2026-11-24 실측):
+        ``절대값(PTPCoordinate/PTPJoint) × PTPCommon 비율% × ArmSpeedRatio(type 1)%``.
+        여기서는 절대값을 공장 기본값으로, ArmSpeedRatio 를 100% 로 고정하고
+        PTPCommon 비율만 ``percent`` 로 바꾼다. 그래서 숫자 하나로 속도가 정해지고,
+        앞 프로그램이 무엇을 남겼든 결과가 같다.
+
+        ※ 0.2.x 까지는 ``set_speed(v, a)`` 가 v 를 비율(%)과 절대값(mm/s) 양쪽에 넣어
+        ``set_speed(50, 50)`` 이 약 25mm/s 였다. 이제는 약 150mm/s 다.
+        """
+        if percent is None:
+            percent = velocity          # 예전 키워드 set_speed(velocity=..., acceleration=...) 호환
+        if percent is None:
+            raise DobotValueError("set_speed: 속도(%)를 주세요 — 예: arm.set_speed(50)")
+        accel = percent if acceleration is None else acceleration
+        for name, v in (("percent", percent), ("acceleration", accel)):
+            if not 1 <= float(v) <= 100:
+                raise DobotValueError(f"set_speed: {name} 는 1~100 이어야 합니다 (받은 값 {v})")
+        self.cmds.set_ptp_coordinate_params(_XYZ_VEL, _XYZ_ACC, r_velocity=_R_VEL,
+                                            r_acceleration=_R_ACC)
+        self.cmds.set_ptp_joint_params(_JOINT_VEL, _JOINT_ACC)
+        self.cmds.set_arm_speed_ratio(100, type=1)
+        self.cmds.set_ptp_common_params(float(percent), float(accel))
+
+    def get_speed(self) -> dict:
+        """지금 컨트롤러의 실제 속도 설정을 읽는다.
+
+        ``percent`` 는 PTPCommon 비율 × ArmSpeedRatio 를 곱한 **실효 비율**이고,
+        ``xyz_mm_s`` 는 그걸 절대값에 곱한 직선 이동 속도(mm/s)다.
+        """
+        common = self.cmds.get_ptp_common_params() or {}
+        ratio = self.cmds.get_arm_speed_ratio(type=1) or {}
+        coord = self.cmds.get_ptp_coordinate_params() or {}
+        arm_pct = float(ratio.get("value", 100))
+        pct = float(common.get("velocityRatio", 0)) * arm_pct / 100
+        return {
+            "percent": pct,
+            "acceleration": float(common.get("accelerationRatio", 0)),
+            "arm_ratio": arm_pct,
+            "xyz_mm_s": float(coord.get("xyzVelocity", 0)) * pct / 100,
+        }
 
     # -- homing --------------------------------------------------------------
 
@@ -186,9 +345,13 @@ class MagicianLite:
         ``wait`` 가 True(기본)면 ``isWaitForFinish=true`` 를 보내 DobotLink 가
         원점복귀가 물리적으로 끝날 때까지 막는다.
         """
+        self._auto_clear()
         if any(v is not None for v in (x, y, z, r)):
             self.set_home(x, y, z, r)
-        return self.cmds.set_home_cmd(queued=True, wait_finish=wait)
+        idx = self.cmds.set_home_cmd(queued=True, wait_finish=wait)
+        if wait:
+            self._auto_clear()
+        return idx
 
     def set_home(
         self,
@@ -221,44 +384,63 @@ class MagicianLite:
 
     def move_to(
         self, x: float, y: float, z: float, r: float = 0, *,
-        mode: int = PTPMode.MOVL_XYZ, wait: bool = False,
+        mode: int = PTPMode.MOVL_XYZ, wait: bool = True,
     ) -> Optional[int]:
         """Move to an absolute Cartesian pose (defaults to a straight-line move).
 
-        When ``wait`` is True, ``isWaitForFinish=true`` is sent so DobotLink
-        itself blocks until the move physically completes; when False
-        (default), the move is only queued and this returns immediately.
+        **기본으로 기다린다**(``wait=True``, 0.2.3~): 이 줄에서 팔이 도착한 뒤 다음 줄로
+        넘어간다. DobotLink 에 ``isWaitForFinish=true`` 를 보내 물리적으로 끝날 때까지 막는다.
+        여러 점을 멈춤 없이 이어 가고 싶을 때만 ``wait=False``(큐에만 넣고 바로 반환).
         """
-        return self.cmds.set_ptp_cmd(mode, x, y, z, r, queued=True, wait_finish=wait)
+        self._auto_clear()
+        idx = self.cmds.set_ptp_cmd(mode, x, y, z, r, queued=True, wait_finish=wait)
+        if wait:
+            self._auto_clear()  # 한계에 걸려 끝났으면 다음 줄이 막히지 않게
+        return idx
 
     def move_relative(
-        self, dx: float = 0, dy: float = 0, dz: float = 0, dr: float = 0, *, wait: bool = False
+        self, dx: float = 0, dy: float = 0, dz: float = 0, dr: float = 0, *, wait: bool = True
     ) -> Optional[int]:
-        """Move by a relative Cartesian offset (straight-line increment)."""
-        return self.cmds.set_ptp_cmd(
+        """Move by a relative Cartesian offset (straight-line increment). 기본으로 기다린다."""
+        self._auto_clear()
+        idx = self.cmds.set_ptp_cmd(
             PTPMode.MOVL_XYZ_INC, dx, dy, dz, dr, queued=True, wait_finish=wait
         )
+        if wait:
+            self._auto_clear()
+        return idx
 
     # -- effector aliases --------------------------------------------------
 
-    def suck(self, on: bool, *, wait: bool = False) -> Optional[int]:
-        """Turn the suction cup on (grab) or off (release).
+    def suck(self, on: bool, *, wait: bool = True, settle: float = EFFECTOR_SETTLE) -> Optional[int]:
+        """흡착 켜기(잡기, ``on=True``) / 끄기(놓기). **기본으로 기다린다.**
 
-        ``wait=True`` 면 이 동작이 실제로 끝날 때까지 기다린다(기본은 큐에만 넣는다).
+        잡거나 놓은 동작이 실행된 뒤 ``settle`` 초 머문다(공기 압력이 차야 실제로 잡히고,
+        빠져야 놓인다). 그래서 바로 다음 줄에서 들어 올려도 덜 잡힌 채 들리지 않는다.
+        ``wait=False`` 면 예전처럼 큐에만 넣고 바로 반환한다(settle 도 안 넣는다).
         """
-        idx = self.effector.suck(bool(on))
+        return self._effector(self.effector.suck, on, wait, settle)
+
+    def grip(self, on: bool, *, wait: bool = True, settle: float = EFFECTOR_SETTLE) -> Optional[int]:
+        """집게 닫기(``on=True``) / 열기. **기본으로 기다린다** — :meth:`suck` 과 같다."""
+        return self._effector(self.effector.grip, on, wait, settle)
+
+    def servo(self, index: int, angle: float, *, wait: bool = True) -> Optional[int]:
+        """끝단 서보 ``index`` 를 ``angle`` 도로. 기본으로 기다린다."""
+        idx = self.effector.servo(index, angle)
         if wait:
             self.wait()
         return idx
 
-    def grip(self, on: bool, *, wait: bool = False) -> Optional[int]:
-        """Close the gripper (``on=True``) or open it.
-
-        ``wait=True`` 면 집게가 실제로 다 움직일 때까지 기다린다.
-        """
-        idx = self.effector.grip(bool(on))
+    def _effector(self, fn, on: bool, wait: bool, settle: float) -> Optional[int]:
+        idx = fn(bool(on))
         if wait:
             self.wait()
+            # 큐가 빈 뒤에 머문다. 큐 안의 SetWAITCmd 는 안 된다 — 큐 인덱스는 명령이
+            # *시작될 때* 올라가서 wait() 가 대기 명령 시작 시점에 풀린다(실측: 0.5s 설정에
+            # 0.32s 반환). 다음 줄의 명령은 아직 안 보냈으니 여기서 쉬는 것이 곧 팔이 머무는 것.
+            if settle and settle > 0:
+                time.sleep(settle)
         return idx
 
     def pump_off(self, *, wait: bool = True) -> None:
@@ -294,6 +476,7 @@ class MagicianLite:
         sent -- the steps execute sequentially without overlap, and the call
         blocks until the final move completes.
         """
+        self._auto_clear()
         sx, sy, sz = src
         dx, dy, dz = dst
         m = PTPMode.MOVL_XYZ
@@ -307,6 +490,16 @@ class MagicianLite:
         self.cmds.set_suction_cup(True, False)
         self.cmds.set_wait_cmd(settle_ms)
         self.cmds.set_ptp_cmd(m, dx, dy, z_safe, 0, wait_finish=True)
+
+
+def _say(text: str) -> None:
+    """학생 출력창에 보이도록 stderr 로 한 줄(또는 여러 줄) 알린다."""
+    print(f"[dobotkit] {text}", file=sys.stderr, flush=True)
+
+
+def _alarm_report(title: str, alarms: List[Alarm]) -> str:
+    """경보 목록을 사람이 읽을 여러 줄 메시지로."""
+    return title + ":\n" + "\n".join(f"  {a}" for a in alarms)
 
 
 def _pick_port(ports: list) -> str:
@@ -326,4 +519,7 @@ def _pick_port(ports: list) -> str:
         for p in ports:
             if want in text(p):
                 return p["portName"]
-    return ports[0]["portName"]
+    # 이름으로 못 가리면 Bluetooth 직렬 링크는 건너뛴다 — 팔은 USB 로 붙는다
+    # (2026-11-24: Bluetooth COM10 을 먼저 집어 연결에 실패했다).
+    wired = [p for p in ports if "bluetooth" not in text(p)]
+    return (wired or ports)[0]["portName"]

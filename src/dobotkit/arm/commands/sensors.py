@@ -36,3 +36,7 @@ class SensorMixin(_Base):
 
     def get_alarms_state(self) -> Any:
         return self._call("GetAlarmsState")
+
+    def clear_all_alarms_state(self) -> Any:
+        """``ClearAllAlarmsState`` — DobotLab 의 '경보 해제' 버튼이 보내는 것과 같다."""
+        return self._call("ClearAllAlarmsState")

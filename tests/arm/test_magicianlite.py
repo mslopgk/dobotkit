@@ -145,7 +145,7 @@ def test_pump_off_wait_false_cuts_immediately():
     """비상정지 경로는 기다리면 안 된다 — 정지 버튼이 먹지 않게 된다."""
     c = FakeClient(results={"Magician.SetEndEffectorGripper": {"queuedCmdIndex": 7}})
     arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
-    arm.grip(True)
+    arm.grip(True, wait=False)
     arm.pump_off(wait=False)
     assert "Magician.GetQueuedCmdCurrentIndex" not in c.methods_called()
 
@@ -215,3 +215,20 @@ def test_auto_port_prefers_the_arm_not_the_first_entry():
     arm = MagicianLite(port="auto", auto_connect=False, _client=c)
     arm.connect()
     assert arm.cmds.port_name == "COM9"
+
+
+def test_pick_port_skips_bluetooth_serial_links():
+    """★ 2026-11-24 실측: 이 PC 의 SearchDobot 은 Bluetooth 직렬 링크 7개 + 'USB 직렬 장치'(팔)
+    를 돌려주는데, 이름으로 못 가리면 ports[0](=Bluetooth COM10)을 골라 연결에 실패했다."""
+    from dobotkit.arm.magicianlite import _pick_port
+    ports = [
+        {"description": "표준 Bluetooth에서 직렬 링크", "portName": "COM10"},
+        {"description": "USB 직렬 장치", "portName": "COM12"},
+        {"description": "표준 Bluetooth에서 직렬 링크", "portName": "COM13"},
+    ]
+    assert _pick_port(ports) == "COM12"
+
+
+def test_pick_port_all_bluetooth_falls_back_to_first():
+    from dobotkit.arm.magicianlite import _pick_port
+    assert _pick_port([{"description": "Bluetooth link", "portName": "COM3"}]) == "COM3"

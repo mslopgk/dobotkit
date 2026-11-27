@@ -85,7 +85,7 @@ with dobotkit.MagicianLite(port="auto") as arm:
     arm.home(wait=True)
 
     # Set a gentle speed/acceleration (percentages; pydobot-compatible).
-    arm.set_speed(velocity=100, acceleration=100)
+    arm.set_speed(100)          # % of max (100% ≈ 300 mm/s straight-line); connect() defaults to 50%
 
     # Absolute straight-line move to (x, y, z, r) in mm/degrees; wait for finish.
     arm.move_to(220, 0, 40, 0, mode=PTPMode.MOVL_XYZ, wait=True)
@@ -108,15 +108,35 @@ with dobotkit.MagicianLite(port="auto") as arm:
     print(f"final pose: x={pose['x']:.1f} y={pose['y']:.1f} z={pose['z']:.1f}")
 ```
 
-`wait=True` sends `isWaitForFinish=true`, so DobotLink blocks until the move
+Every action **waits by default** (`wait=True`, since 0.2.3): the line returns
+only after the arm has arrived / the gripper has actuated, so code runs in the
+order it is written. Pass `wait=False` to only queue a move (smooth multi-point
+paths). `wait=True` sends `isWaitForFinish=true`, so DobotLink blocks until the move
 physically completes before returning (raising `DobotTimeoutError` only if the
 per-call deadline elapses). Keep targets inside the workspace — a target that
 drives a joint near its travel limit can fault.
 
-> **If the arm accepts commands but does not move**, its controller has an
-> active alarm (motion is silently blocked while sensors/IO/effector still
-> work). This is not reliably clearable from software — **power-cycle the arm**
-> to clear it, then reconnect.
+### Alarms (경보) — read and clear
+
+If the arm accepts commands but does not move, check for an **active alarm**
+(over-temperature 99 silently blocks motion while sensors/IO/effector still work).
+By default (`auto_clear_alarms=True`) the arm checks before every motion command
+and after every `wait=True` move, and clears clearable alarms on its own.
+
+```python
+for a in arm.alarms():        # [] when healthy
+    print(a)                  # [34] 이동 중 관절 각도가 소프트 한계를 넘음 → arm.clear_alarms() 로 해제하세요
+
+if not arm.clear_alarms():    # ClearAllAlarmsState + re-read (queue untouched)
+    ...                       # still active -> RuntimeWarning says what to do
+
+arm.check_alarms()            # raises DobotAlarmError(codes=[...]) if any
+```
+
+Each alarm carries an `action` (from DobotLab's own alarm table):
+`"clear"` — just clear it; `"move"` — joint limit / lost step, move the arm back
+inside the workspace first, then clear; `"restart"` — over-temperature (99) /
+file system, **power-cycle the arm** (software cannot clear it).
 
 ### MagicBox peripherals (sensors, ADC/DI reads)
 

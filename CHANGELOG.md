@@ -5,6 +5,60 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.3] - 2026-11-27
+
+### Added
+
+- **경보(알람) 읽기·해제** — `MagicianLite.alarms()` / `clear_alarms()` / `check_alarms()`,
+  코드표 모듈 `dobotkit.arm.alarms`(`Alarm`, `decode_alarms`, `ALARM_TABLE`).
+  - 코드표·한국어 문구·대처 분류(`clear`/`move`/`restart`)는 DobotLab 내부 알람 표에서 옮김.
+    비트 n = 코드 n. 그동안 "byte12=0x08" 로 보던 해제 안 되는 경보는 **99 = 과열**(재시작 필요)이었다.
+  - `clear_alarms()` = `ClearAllAlarmsState` → 되읽어 확인. 남으면 `False` + 대처가 적힌 `RuntimeWarning`.
+    **큐는 건드리지 않는다**(`QueuedCmdClear` 는 장치 전역이라 다른 프로그램의 남은 동작까지 지움).
+    실측: 큐를 안 비워도 해제 뒤 이동 정상, 경보 34 상태에서도 큐 명령은 실행됨. 필요하면 `clear_queue=True`.
+  - `connect()` 가 이미 걸린 경보를 `RuntimeWarning` 으로 알려 준다.
+  - 실기 검증(2026-11-24, COM12): 경보 34 발생 → `clear_alarms()` True → 이동 정상 재개.
+- **경보 자동 해제 `MagicianLite(auto_clear_alarms=True)` (기본 켜짐)** — 사용자 요구 "경보 뜨면 수시로 해제".
+  connect 시, 모션 명령(home/move_to/move_relative/pick_and_place) 직전, `wait=True` 이동 직후에 경보를 확인해
+  풀 수 있으면 해제하고 stderr 에 `[dobotkit] 경보를 자동 해제했습니다: ...` 를 남긴다. 과열 등 재시작 경보는
+  해제를 반복하지 않고 한 번만 알린다. 점검 실패는 모션을 막지 않는다. 실기 검증: 경보 34 → 자동 해제 → 다음 이동 정상.
+- `ArmCommands.clear_all_alarms_state()`.
+
+### Changed
+
+- **모든 동작이 기본으로 기다린다** — `move_to`/`move_relative`/`suck`/`grip`(+ 새 `servo`) 의 `wait` 기본값
+  `False` → `True`. 블록 코드는 wait 인자를 못 넣으므로(robotSpecs.json), 예전엔 전부 큐에만 들어가
+  "잡기 전에 들어 올림", "팔 도착 전에 카메라 촬영", "프로그램 끝에 남은 동작 잘림"이 났다.
+  이제 블록 순서 = 실행 순서. 연속 경로가 필요하면 `wait=False`.
+  - 흡착·집게는 동작 후 `settle=0.5`초 머문다(공기 압력). 큐 안 `SetWAITCmd` 가 아니라 큐가 빈 뒤 sleep —
+    큐 인덱스는 명령 *시작* 시 올라가서 SetWAITCmd 로는 0.5s 설정이 0.32s 에 풀렸다(실측).
+  - `set_speed`/`disconnect` 는 계속 즉시(정지 버튼).
+  - 실기(COM12): move_to/move_relative 반환 직후 pose = 목표, grip/suck 반환 직후 상태 되읽기 일치, 각 ≈0.5s.
+- **`set_speed()` 의미 변경 — 이제 `set_speed(percent, acceleration=None)`, 1~100%.**
+  실측(2026-11-24) Lite 속도 = 절대값(PTPCoordinate/Joint) × PTPCommon 비율% × ArmSpeedRatio(type 1)%.
+  예전엔 인자 하나를 비율(%)과 절대값(mm/s) 양쪽에 넣어 `set_speed(50,50)` ≈ 25mm/s 였다(숫자가 제곱으로 먹음).
+  이제 절대값=공장값(xyz 300mm/s), ArmSpeedRatio=100 으로 고정하고 비율만 바꾼다 → 50% ≈ 150mm/s.
+  범위 밖이면 `DobotValueError`.
+- **연결 시 속도를 맞춘다 — `MagicianLite(speed=50)` 기본.** 컨트롤러가 앞 프로그램(DobotLab·Robot 탭)이
+  남긴 속도를 기억해 같은 코드가 PC/순서마다 다른 속도로 돌던 문제. `speed=None` 이면 그대로 둔다.
+
+### Added
+
+- `MagicianLite.get_speed()` → `{percent, acceleration, arm_ratio, xyz_mm_s}` (실효 비율 = PTPCommon × ArmSpeedRatio).
+- `ArmCommands.set_ptp_joint_params / set_arm_speed_ratio / get_ptp_common_params / get_ptp_coordinate_params / get_arm_speed_ratio`.
+
+### Fixed
+
+- **`wait=True` 이동이 약 5초 만에 끊기고 팔이 그 자리에 서던 문제.** `isWaitForFinish` 에
+  `timeout`(ms) 을 안 주면 DobotLink 가 약 5초 뒤 `action timeout`(code 160) 을 내고 팔·큐를 멈춘다
+  (2026-11-24 실측 — DobotLab 은 timeout 을 붙여 보낸다). 속도가 낮거나 이동이 길면
+  (25mm/s 면 ≈125mm 이상) 터졌다. 이제 `SetPTPCmd`/`SetHOMECmd` 에 `timeout=120000` 을 보내고
+  소켓 대기도 125초로 늘렸다. 실기: 30mm/s 로 220mm 이동 6.3초 완주.
+- `port="auto"` 가 Bluetooth 직렬 링크(COM10)를 팔로 골라 연결에 실패하던 문제 —
+  이름으로 못 가리면 Bluetooth 포트는 건너뛴다.
+
 ## [0.2.2] - 2026-11-05
 
 ### Fixed

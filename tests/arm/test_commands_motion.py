@@ -38,3 +38,26 @@ def test_set_wait_cmd_maps_timeout():
     assert _Cmds(c, "COM8").set_wait_cmd(200, queued=True) == 3
     _, p = c.find_call("Magician.SetWAITCmd")
     assert p == {"portName": "COM8", "timeout": 200, "isQueued": True}
+
+
+def test_wait_finish_sends_dobotlink_action_timeout():
+    """★ 2026-11-24 실측: isWaitForFinish 에 `timeout`(ms) 을 안 주면 DobotLink 가 약 5초 뒤
+    'action timeout'(code 160) 을 내고 **팔을 그 자리에 멈춘다**. 느린 속도·긴 이동에서
+    팔이 중간에 서던 원인. DobotLab 도 SetPTPCmd/SetHOMECmd 에 timeout 을 붙여 보낸다."""
+    from tests.conftest import FakeClient
+    from dobotkit.arm.commands import ArmCommands
+    c = FakeClient(result={"queuedCmdIndex": 1})
+    cmds = ArmCommands(c, "COM8")
+    cmds.set_ptp_cmd(2, 1, 2, 3, 0, wait_finish=True)
+    cmds.set_home_cmd(wait_finish=True)
+    for m in ("Magician.SetPTPCmd", "Magician.SetHOMECmd"):
+        p = c.find_call(m)[1]
+        assert p["timeout"] >= 60000, m
+
+
+def test_no_wait_does_not_send_timeout():
+    from tests.conftest import FakeClient
+    from dobotkit.arm.commands import ArmCommands
+    c = FakeClient(result={"queuedCmdIndex": 1})
+    ArmCommands(c, "COM8").set_ptp_cmd(2, 1, 2, 3, 0, wait_finish=False)
+    assert "timeout" not in c.find_call("Magician.SetPTPCmd")[1]
