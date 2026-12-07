@@ -23,7 +23,7 @@ within tolerance; a clearance-blocked direction returns ``aborted=True`` with a
 from __future__ import annotations
 
 import dobotkit.go.navigation as navigation
-from dobotkit.go.navigation import PreciseMover
+from dobotkit.go.navigation import PreciseMover, WaypointNav
 
 from .conftest import SimulatedGo
 
@@ -339,3 +339,90 @@ def test_goto_distance_aborts_when_clearance_lost_mid_move(monkeypatch):
     assert "clearance lost mid-move" in res["reason"]
     assert abs(res["achieved"]) < 500      # stopped well short of the target
     assert go.emergency_stops >= 1
+
+
+# --------------------------------------------------------------------------
+# WaypointNav — absolute mat-coordinate navigation ("go to this coordinate").
+# --------------------------------------------------------------------------
+class TestWaypointNav:
+    """Pins down the coordinate layer on top of ``PreciseMover``.
+
+    The sign of the turn is the headline case. ``WaypointNav`` was ported from
+    an older prototype whose ``yaw_delta(start, current)`` returned
+    ``current - start``, while this package's ``yaw_delta(a, b)`` returns
+    ``a - b`` — the opposite argument order. A call copied over verbatim reads
+    correctly and computes the negation, so the robot turns **the wrong way**.
+    On hardware (2026-11-30) a requested bearing of +94.7deg left the car at
+    -99.2deg: it swung ~95deg right instead of left and drove off the mat.
+    Nothing in the types catches that, so it is pinned here.
+    """
+
+    def _nav(self, monkeypatch, **go_kwargs):
+        go = SimulatedGo(**go_kwargs)
+        clock = FakeClock()
+        monkeypatch.setattr(navigation.time, "monotonic", clock.monotonic)
+        monkeypatch.setattr(navigation.time, "sleep", lambda _s: None)
+        return go, WaypointNav(go), clock
+
+    def test_set_start_zeroes_the_odometer_in_cm(self, monkeypatch):
+        go, nav, _ = self._nav(monkeypatch)
+        nav.set_start(12.0, -3.5, heading_deg=45.0)
+        # cm -> mm happens here and only here.
+        assert go.set_odometer_calls[-1] == (120.0, -35.0, 45.0)
+        pose = nav.pose_cm()
+        assert pose["x_cm"] == 12.0 and pose["y_cm"] == -3.5
+
+    def test_face_turns_toward_the_target_not_away(self, monkeypatch):
+        """A target to the left must command a positive (CCW) turn."""
+        go, nav, _ = self._nav(monkeypatch, yaw=0.0)
+        nav.face(90.0)
+        # Every commanded rotation must be CCW (+); a negated delta would make
+        # these all negative and the robot would end up facing -90deg.
+        spins = [r for (_x, _y, r) in go.moves if r]
+        assert spins, "no rotation was commanded"
+        assert all(r > 0 for r in spins), f"turned the wrong way: {spins}"
+
+    def test_face_turns_right_for_a_target_on_the_right(self, monkeypatch):
+        go, nav, _ = self._nav(monkeypatch, yaw=0.0)
+        nav.face(-90.0)
+        spins = [r for (_x, _y, r) in go.moves if r]
+        assert spins and all(r < 0 for r in spins), f"turned the wrong way: {spins}"
+
+    def test_go_to_a_point_on_the_left_turns_left(self, monkeypatch):
+        """(0,0) facing 0deg -> (0, 20) is straight to the left: turn must be +."""
+        go, nav, _ = self._nav(monkeypatch, yaw=0.0)
+        nav.set_start(0.0, 0.0, heading_deg=0.0)
+        res = nav.go_to(0.0, 20.0, max_iters=1)
+        spins = [r for (_x, _y, r) in go.moves if r]
+        assert spins and all(r > 0 for r in spins), f"turned the wrong way: {spins}"
+        assert res["legs"], "no leg was attempted"
+        assert abs(res["legs"][0]["bearing"] - 90.0) < 1e-6
+
+    def test_go_to_returns_immediately_when_already_there(self, monkeypatch):
+        go, nav, _ = self._nav(monkeypatch)
+        nav.set_start(5.0, 5.0)
+        res = nav.go_to(5.0, 5.0, arrive_tol_cm=2.0)
+        assert res["arrived"] is True
+        assert res["legs"] == []
+        assert not [m for m in go.moves if any(m)], "must not move at all"
+
+    def test_go_to_stops_retrying_once_a_leg_is_blocked(self, monkeypatch):
+        """A blocked direction must not be retried max_iters times."""
+        go, nav, _ = self._nav(monkeypatch, yaw=0.0)
+        go.clearances = {"front": 5.0, "back": 40.0, "left": 40.0, "right": 40.0}
+        nav.set_start(0.0, 0.0, heading_deg=0.0)
+        res = nav.go_to(30.0, 0.0, max_iters=3)
+        assert res["arrived"] is False
+        assert len(res["legs"]) == 1, "retried into the same obstacle"
+        assert res["legs"][0]["move"]["aborted"] is True
+
+    def test_timeouts_scale_with_the_distance(self):
+        """A fixed 8s deadline cut a 30cm leg in half on hardware."""
+        short = navigation._move_budget_s(50, 20)
+        long = navigation._move_budget_s(300, 20)
+        assert long > short
+        assert long > 8.0, "a 30cm leg needs more than the 8s default"
+        assert navigation._move_budget_s(1e9, 20) <= navigation.BUDGET_MAX_S
+        assert navigation._move_budget_s(0.1, 20) >= navigation.BUDGET_MIN_S
+        # A zero/negative speed must not divide by zero.
+        assert navigation._move_budget_s(100, 0) == navigation.BUDGET_MAX_S

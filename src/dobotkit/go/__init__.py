@@ -10,6 +10,8 @@ Exported names:
   (shared with the arm stack).
 * :class:`~dobotkit.go.magiciango.MagicianGO` -- the high-level GO wrapper
   (continuous drive, native sensors, MagicBox sensors/IO, LED/buzzer, alarms).
+* :class:`~dobotkit.go.navigation.WaypointNav` -- absolute mat-coordinate
+  navigation ('go to this point') built on PreciseMover.
 * :class:`~dobotkit.go.navigation.PreciseMover` -- sensor-feedback closed-loop
   motion (drive an exact distance / turn an exact angle).
 
@@ -25,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only, not imported at runtime
     from dobotkit.link import DobotLinkClient
     from .magiciango import MagicianGO
-    from .navigation import NavigationAborted, PreciseMover
+    from .navigation import NavigationAborted, PreciseMover, WaypointNav
 
 # Public name -> (submodule, attribute). Deferred to first access so importing
 # this subpackage never eagerly imports ``websockets``.
@@ -34,9 +36,11 @@ _LAZY = {
     "MagicianGO": ("dobotkit.go.magiciango", "MagicianGO"),
     "NavigationAborted": ("dobotkit.go.navigation", "NavigationAborted"),
     "PreciseMover": ("dobotkit.go.navigation", "PreciseMover"),
+    "WaypointNav": ("dobotkit.go.navigation", "WaypointNav"),
 }
 
-__all__ = ["DobotLinkClient", "MagicianGO", "NavigationAborted", "PreciseMover"]
+__all__ = ["DobotLinkClient", "MagicianGO", "NavigationAborted", "PreciseMover",
+           "WaypointNav"]
 
 
 def __getattr__(name: str) -> Any:

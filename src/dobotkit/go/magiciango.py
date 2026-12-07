@@ -13,7 +13,9 @@ the commanded velocity until told to stop. This is the trusted, hardware-proven
 path. For *precise* closed-loop motion (drive an exact distance, turn an exact
 angle) build a loop out of continuous :meth:`move` plus sensor feedback with
 :class:`dobotkit.go.navigation.PreciseMover` — the firmware's own queued
-closed-loop commands are not exposed here because they can hang on this chassis.
+closed-loop commands are not exposed here because, measured on this chassis
+(2026-11-30, COM8, open floor), **they do not move the robot at all** -- see
+:class:`~dobotkit.go.navigation.WaypointNav` for the evidence table.
 
 **MagicBox peripherals.** The GO carries the same MagicBox hub as the arm; its
 sensor/IO reads live on the ``MagicBox.*`` namespace and are exposed through the

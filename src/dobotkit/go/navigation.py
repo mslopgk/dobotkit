@@ -37,10 +37,10 @@ the power, so this matters):
 from __future__ import annotations
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dobotkit.exceptions import DobotError
-from dobotkit.go.geometry import clamp_speed, yaw_delta
+from dobotkit.go.geometry import bearing, clamp_speed, cm_to_mm, mm_to_cm, yaw_delta
 
 __all__ = ["NavigationAborted", "PreciseMover"]
 
@@ -93,6 +93,40 @@ RECHECK_S: float = 0.25
 # Anything exposing the MagicianGO method surface used here (move/forward/spin/
 # odometer/imu_angle/ultrasonic/clearance_ok/stop/emergency_stop/set_odometer).
 GoLike = Any
+
+
+# Travel/turn speed per unit of commanded speed, measured on hardware
+# (2026-11-30, COM8, battery 29-46%): a commanded speed of 12 moved the car at
+# ~10-12 mm/s, and a commanded 20 managed ~18 mm/s, so roughly 1 mm/s per unit.
+# Rotation measured ~22 deg/s at a commanded 15, so ~1.5 deg/s per unit.
+# These are only used to size timeouts, never to control motion, so a rough
+# figure is fine — but it must be roughly right, or legs get cut off midway.
+MM_PER_S_PER_UNIT: float = 0.9
+DEG_PER_S_PER_UNIT: float = 1.4
+
+#: Slack factor over the estimate (battery sag, carpet, a tapering speed
+#: profile near the target) and the floor/ceiling a computed budget is held to.
+BUDGET_SLACK: float = 2.5
+BUDGET_MIN_S: float = 4.0
+BUDGET_MAX_S: float = 60.0
+
+
+def _budget_s(amount: float, rate: float) -> float:
+    """Seconds to allow for ``amount`` of travel at ``rate`` per second."""
+    if rate <= 0:
+        return BUDGET_MAX_S
+    return max(BUDGET_MIN_S, min(BUDGET_MAX_S, abs(amount) / rate * BUDGET_SLACK))
+
+
+def _move_budget_s(distance_mm: float, speed: float) -> float:
+    """Timeout to allow for driving ``distance_mm`` at commanded ``speed``."""
+    return _budget_s(distance_mm, abs(speed) * MM_PER_S_PER_UNIT)
+
+
+def _turn_budget_s(deg: float, speed: float) -> float:
+    """Timeout to allow for turning ``deg`` at commanded ``speed``."""
+    return _budget_s(deg, abs(speed) * DEG_PER_S_PER_UNIT)
+
 
 
 class PreciseMover:
@@ -362,3 +396,178 @@ class PreciseMover:
         finally:
             self._settle_stop()
         return _finish(result, raise_on_abort)
+
+
+class WaypointNav:
+    """Absolute mat-coordinate navigation on top of :class:`PreciseMover`.
+
+    This is the "go to a place / go to a coordinate" primitive that DobotLab's
+    own block set offers. It is **not** the firmware's own closed-loop move:
+    those commands **do not move this chassis at all**, which is why
+    :class:`PreciseMover` exists. Here the same sensor-feedback loop is aimed at
+    an absolute point.
+
+    Re-measured 2026-11-30 (COM8, open floor, all four ultrasonic at the 40 cm
+    ceiling, battery 23-25%), with a working ``SetMoveSpeed`` baseline taken
+    immediately before each attempt (1.0 s of continuous drive = 19.5 mm):
+
+    ===================================  =========================  ========
+    command                              DobotLink says             odometer
+    ===================================  =========================  ========
+    ``SetMoveDist`` 50 mm, fire-and-forget  ``{'index': N}`` in 0.3 s  0.0 mm
+    ``SetMoveDist`` 50 mm, wait-for-finish  ``{'index': N}`` in 0.3 s  0.0 mm
+    ``SetRotate`` 30 deg                    ``{'index': N}`` in 0.3 s  0.0 mm
+    ``SetIncrementClosedLoop`` 50 mm        error after 12.7 s         0.0 mm
+    ``SetMoveDist`` with no flags           no reply (12 s timeout)    0.0 mm
+    ===================================  =========================  ========
+
+    Ruled out while measuring: a premature stop from the test itself (the move
+    was watched for 4 s with nothing else sent — 13 odometer reads, all zero);
+    nearby obstacles (repeated in the middle of an open room); a missing queue
+    start (the GO plugin has no ``QueuedCmd*`` API at all -- ``402 no this
+    MagicianGo api``); and ``SetRunningMode`` 0/1 and ``SetCoordClosedLoop``
+    both enabled. A ``timeout`` of 604800000 ms (7 days), which the older
+    prototype sent, does explain the *hang* -- with a sane 8-15 s timeout the
+    call returns ``code 160 action timeout`` instead -- but the motion never
+    happens either way.
+
+    How the coordinate frame is established: the GO odometer ``(x, y, yaw)`` is a
+    plane pose integrated from the last ``set_odometer`` call, so zeroing it at a
+    known spot on the mat makes the odometer *be* mat coordinates.
+    :meth:`set_start` does that; everything after is absolute.
+
+    Units: mat coordinates are **cm** (what people measure on the mat and what
+    the DobotLab UI shows); :class:`PreciseMover` primitives take **mm**. The
+    cm<->mm conversion happens only here, at this one boundary.
+
+    Conventions, consistent with the odometer and
+    :func:`~dobotkit.go.geometry.bearing`: ``x+`` = forward along heading 0,
+    ``y+`` = left, heading ``0deg`` = ``+X``, counter-clockwise positive.
+
+    Heading comes from the **odometer** yaw, never the IMU: ``set_odometer``
+    zeros the odometer into the mat frame while IMU yaw stays referenced to
+    power-on. Mixing the two put them more than 24deg apart on hardware.
+
+    Safety is inherited, not re-invented: every motion goes through
+    :class:`PreciseMover`, which clearance-checks before and during a move,
+    guards against stalls, carries an absolute timeout and always ends stopped.
+
+    Example::
+
+        with MagicianGO.open(port_name="COM8") as go:
+            nav = WaypointNav(go)
+            nav.set_start(0, 0, heading_deg=0)   # declare where the robot is
+            nav.go_to(30, 0)                     # 30 cm straight ahead
+            nav.go_to(30, 20)                    # then 20 cm to its left
+            nav.face(180)                        # turn to face -X
+    """
+
+    def __init__(self, go: GoLike, mover: Optional["PreciseMover"] = None) -> None:
+        self.go = go
+        self.mover = mover if mover is not None else PreciseMover(go)
+        self._heading = 0.0          # last recorded mat heading (deg)
+
+    # ---- establishing the frame ------------------------------------------
+    def set_start(self, x_cm: float, y_cm: float,
+                  heading_deg: float = 0.0) -> Dict[str, float]:
+        """Declare the robot's current mat pose, zeroing the odometer to it.
+
+        The caller is asserting ground truth: if the robot is not actually at
+        ``(x_cm, y_cm)`` facing ``heading_deg``, every later move is off by that
+        much. Measure it on the mat, do not guess.
+        """
+        self.go.set_odometer(cm_to_mm(x_cm), cm_to_mm(y_cm), heading_deg)
+        self._heading = float(heading_deg)
+        return {"x_cm": float(x_cm), "y_cm": float(y_cm),
+                "heading_deg": float(heading_deg)}
+
+    def pose_cm(self) -> Dict[str, float]:
+        """Read the current mat pose as ``{x_cm, y_cm, heading_deg}``."""
+        odo = self.go.odometer()
+        heading = float(odo.get("yaw", self._heading))
+        self._heading = heading
+        return {"x_cm": mm_to_cm(float(odo["x"])),
+                "y_cm": mm_to_cm(float(odo["y"])),
+                "heading_deg": heading}
+
+    # ---- motion ----------------------------------------------------------
+    def face(self, heading_deg: float, speed: float = 25,
+             threshold: float = 20, timeout_s: float = 8.0) -> Dict[str, Any]:
+        """Turn in place until facing the absolute mat heading ``heading_deg``.
+
+        ★ The turn is ``target - current``, i.e. ``yaw_delta(heading_deg, cur)``
+        in this package's argument order. Getting it backwards turns the robot
+        **the wrong way**: measured 2026-11-30, a requested bearing of +94.7deg
+        left the car at -99.2deg — it swung 95deg right instead of left and
+        drove off the mat. (The older prototype's ``yaw_delta(start, current)``
+        returned ``current - start``, the opposite order, so a call copied from
+        it reads correctly but computes the negation.)
+        """
+        cur = self.pose_cm()["heading_deg"]
+        res = self.mover.turn_degrees(yaw_delta(heading_deg, cur), speed=speed,
+                                      threshold=threshold, timeout_s=timeout_s)
+        res["bearing"] = float(heading_deg)
+        res["from_heading"] = float(cur)
+        return res
+
+    def go_to(self, x_cm: float, y_cm: float, speed: float = 25,
+              arrive_tol_cm: float = 2.0, max_iters: int = 3,
+              threshold: float = 20, turn_timeout_s: Optional[float] = None,
+              move_timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Drive to the absolute mat point ``(x_cm, y_cm)``.
+
+        Each pass re-measures the pose, turns to the bearing of the target and
+        drives the straight-line distance. Re-measuring is the point: one
+        turn-then-drive keeps whatever heading error the turn had, so the loop
+        repeats up to ``max_iters`` times or until within ``arrive_tol_cm``.
+
+        Stops early when a leg is aborted (clearance interlock or stall) —
+        retrying into the same obstacle would only push against it.
+
+        Timeouts default to **None = computed from the distance**. A fixed
+        deadline is wrong here: :meth:`PreciseMover.goto_distance` defaults to
+        8 s, which is plenty for the short nudges it was written for but cuts a
+        30 cm leg in half (measured 2026-11-30: 142 mm of 300 mm done when the
+        clock ran out, and the caller only saw ``timed_out`` with no distance
+        left to show). Passing a number overrides the estimate.
+
+        Returns ``{start, target, final, residual_cm, iters, legs, arrived}``.
+        """
+        start = self.pose_cm()
+        legs = []
+        arrived = False
+        iters = 0
+
+        for i in range(max(1, int(max_iters))):
+            iters = i + 1
+            cur = self.pose_cm()
+            dx = float(x_cm) - cur["x_cm"]
+            dy = float(y_cm) - cur["y_cm"]
+            dist_cm = (dx * dx + dy * dy) ** 0.5
+            if dist_cm <= arrive_tol_cm:
+                arrived = True
+                break
+
+            head = bearing(dx, dy)
+            turn_deg = yaw_delta(head, cur["heading_deg"])   # target - current
+            turn_res = self.face(
+                head, speed=speed, threshold=threshold,
+                timeout_s=(turn_timeout_s if turn_timeout_s is not None
+                           else _turn_budget_s(turn_deg, speed)))
+            move_res = self.mover.goto_distance(
+                cm_to_mm(dist_cm), speed=speed, axis="x",
+                threshold=threshold,
+                timeout_s=(move_timeout_s if move_timeout_s is not None
+                           else _move_budget_s(cm_to_mm(dist_cm), speed)))
+            legs.append({"iter": iters, "bearing": head, "dist_cm": dist_cm,
+                         "turn": turn_res, "move": move_res})
+            if move_res.get("aborted") or turn_res.get("aborted"):
+                break
+
+        final = self.pose_cm()
+        residual = ((float(x_cm) - final["x_cm"]) ** 2
+                    + (float(y_cm) - final["y_cm"]) ** 2) ** 0.5
+        return {"start": start,
+                "target": {"x_cm": float(x_cm), "y_cm": float(y_cm)},
+                "final": final, "residual_cm": residual, "iters": iters,
+                "legs": legs, "arrived": arrived or residual <= arrive_tol_cm}
