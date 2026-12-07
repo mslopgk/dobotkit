@@ -40,6 +40,29 @@ __all__ = ["MagicianLite"]
 # pick_and_place 의 settle_ms=200 보다 넉넉히 — 학생 코드는 잡자마자 바로 든다.
 EFFECTOR_SETTLE = 0.5
 
+# -- 좌표계 통일 (2026-12-07 DT1524100322 실측) ------------------------------
+# Lite 의 직교좌표계 전체는 컨트롤러에 저장된 '공구 길이' 하나에 끌려다닌다.
+# 그런데 GetEndEffectorParams 는 어떤 상태에서든 {0,0,0} 을 돌려주므로 **읽어서
+# 확인할 수 없다**. 고정 자세에서 GetHOMEParams.x 로 측정한 값:
+#     공구 길이 없음                 107.000
+#     SetEndEffectorType(1|2)        200.000   (+93.00mm)  <- 표준으로 삼는다
+#     SetEndEffectorType(3|4|5)      185.540   (+78.54mm)
+#     SetEndEffectorType(0)          아무것도 안 함(현재 값 유지, 복구 안 됨)
+#     SetEndEffectorParams(0,0,0)    93mm 가 사라진다(전원 재투입하면 복구)
+# EndEffectorType 은 비휘발성이라 부팅 때 그 길이가 다시 적재된다 → 흡착으로
+# 저장된 기기와 레이저로 저장된 기기는 영구히 14.46mm 어긋난다. 그래서
+# '읽어서 비교'가 아니라 **연결할 때마다 단언**하는 것만이 통일 수단이다.
+FRAME_EFFECTOR_TYPE = 1        # SUCTION_CUP → 공구 길이 93.00mm
+
+# 모든 관절이 0°(= 모든 축 직각)인 자세의 직교 좌표. 위 공구 길이에서 실측.
+# HOMEParams 는 '관절 구성'이 아니라 **직교 자세**라서, 저장된 공구 길이가
+# 다르면 같은 물리 자세가 다른 수치로 보고된다. 반드시 위 타입과 함께 쓸 것.
+HOME_RIGHT_ANGLE: Tuple[float, float, float, float] = (239.2156, 0.0, 149.3978, 0.0)
+
+# 손실 스텝 감지 임계(도). 설정 범위 8~15, 작을수록 민감 → 최민감으로 고정.
+# getter 가 없다(GetLostStepValue → code 170). 이것도 단언만 가능하다.
+LOST_STEP_DEGREES = 8.0
+
 # 공장 기본 절대 속도(전원 투입 직후 GetPTPCoordinateParams/GetPTPJointParams 실측값).
 _XYZ_VEL, _XYZ_ACC, _R_VEL, _R_ACC = 300, 400, 200, 200
 _JOINT_VEL = [300, 300, 300, 200]
@@ -61,6 +84,7 @@ class MagicianLite:
         timeout: float = 10.0,
         auto_connect: bool = True,
         auto_clear_alarms: bool = True,
+        normalize_frame: bool = True,
         speed: Optional[float] = 50,
         _client: Optional[Any] = None,
     ) -> None:
@@ -80,6 +104,12 @@ class MagicianLite:
             speed: 연결할 때 맞출 이동 속도(%, 1~100, 기본 50). 컨트롤러는 속도를
                 전원이 꺼질 때까지 기억하므로, 이걸 안 하면 직전에 DobotLab·Robot 탭이
                 남긴 속도로 움직인다. ``None`` 이면 컨트롤러 값을 그대로 둔다.
+            normalize_frame: ``True``(기본)면 연결할 때 :meth:`apply_frame` 을 불러
+                **좌표계를 전 기기 공통값으로 단언**한다 — 공구 길이 93.00mm,
+                홈 = 모든 관절 0°(모든 축 직각), 손실 스텝 임계 8°. 이 세 값은
+                읽어서 확인할 방법이 없고(``GetEndEffectorParams`` 는 언제나
+                ``0,0,0``), 다른 소프트웨어가 바꿔 놓으면 같은 좌표가 최대 93mm
+                어긋난다. 팔은 움직이지 않는다. ``False`` 면 컨트롤러 값을 둔다.
             auto_clear_alarms: ``True``(기본)면 **경보가 뜨면 알아서 해제**한다 —
                 모션 명령(home/move_to/move_relative/pick_and_place)을 보내기 직전과
                 ``wait=True`` 이동이 끝난 직후에 경보를 확인해, 풀 수 있는 경보면
@@ -97,6 +127,7 @@ class MagicianLite:
         self._client = _client
         self._port = port
         self.auto_clear_alarms = bool(auto_clear_alarms)
+        self.normalize_frame = bool(normalize_frame)
         self._speed = speed
         self._alarm_settle = 0.3       # 해제 뒤 되읽기까지 기다리는 시간(초)
         self._reported: set = set()    # 이미 알린 '안 풀리는' 경보 코드
@@ -120,6 +151,8 @@ class MagicianLite:
         self.cmds.connect()
         self.cmds.queue_clear()
         self.cmds.queue_start()
+        if self.normalize_frame:
+            self.apply_frame()
         if self._speed is not None:
             self.set_speed(self._speed)
         # 경보가 이미 걸려 있으면 모션이 조용히 무시된다 — 연결 시점에 바로 처리한다.
@@ -133,6 +166,62 @@ class MagicianLite:
         if active:
             warnings.warn(_alarm_report("팔에 경보가 걸려 있어 움직이지 않을 수 있습니다", active),
                           RuntimeWarning, stacklevel=2)
+
+    def apply_frame(self) -> dict:
+        """좌표계를 전 기기 공통값으로 **단언**한다 (연결할 때 자동 호출).
+
+        Lite 는 이 세 값을 읽어서 확인할 방법이 없다 — ``GetEndEffectorParams``
+        는 언제나 ``{0,0,0}``, ``GetLostStepValue`` 는 아예 없는 명령이다. 그래서
+        비교가 아니라 덮어쓰기로 통일한다. 셋 다 팔을 움직이지 않는다.
+
+        * 공구 길이 → 93.00mm (``SetEndEffectorType(1)``)
+        * 홈 → 모든 관절 0°(모든 축 직각) 자세의 직교 좌표
+        * 손실 스텝 임계 → 8°(최민감)
+
+        Returns:
+            ``{"home": GetHOMEParams 되읽기, "effector_type": 되읽기}``.
+            되읽기가 기대값과 다르면 ``RuntimeWarning`` 을 낸다.
+        """
+        c = self.cmds
+        c._call("SetEndEffectorType", type=FRAME_EFFECTOR_TYPE, isQueued=False)
+        x, y, z, r = HOME_RIGHT_ANGLE
+        c._call("SetHOMEParams", x=x, y=y, z=z, r=r, isQueued=False)
+        try:
+            c._call("SetLostStepValue", value=LOST_STEP_DEGREES, isQueued=False)
+        except Exception:  # pragma: no cover - 구형 펌웨어는 없을 수 있다
+            pass
+        home = c._call("GetHOMEParams")
+        etype = c._call("GetEndEffectorType")
+        # 되읽기가 dict 가 아니면(구형 펌웨어·가짜 클라이언트) 검증은 건너뛴다 —
+        # 쓰기는 이미 나갔고, 확인 실패가 연결을 막아서는 안 된다.
+        if isinstance(home, dict):
+            if abs(home.get("x", x) - x) > 0.01 or abs(home.get("z", z) - z) > 0.01:
+                warnings.warn(f"홈값 단언 실패: 기대 x={x} z={z}, 실제 {home}",
+                              RuntimeWarning, stacklevel=2)
+        return {"home": home, "effector_type": etype}
+
+    def frame_report(self) -> dict:
+        """지금 이 팔의 좌표계 상태를 읽어 사람이 읽을 판정과 함께 돌려준다.
+
+        ``GetHOMEParams.x`` 가 유일한 단서다 — 공구 길이가 직교 변환에 들어가므로,
+        저장된 홈 자세를 읽으면 현재 공구 길이가 드러난다.
+        """
+        c = self.cmds
+        home = c._call("GetHOMEParams")
+        etype = c._call("GetEndEffectorType")
+        etype = etype.get("type") if isinstance(etype, dict) else etype
+        if not isinstance(home, dict) or "x" not in home:
+            return {"home": home, "effector_type": etype, "standard": False,
+                    "note": "HOMEParams 를 읽을 수 없다 — 좌표계 상태 판정 불가"}
+        x = home["x"]
+        matches = abs(x - HOME_RIGHT_ANGLE[0]) < 0.01
+        return {
+            "home": home,
+            "effector_type": etype,
+            "standard": matches,
+            "note": ("표준(공구 길이 93.00mm, 모든 축 직각 홈)" if matches
+                     else f"비표준 — HOMEParams.x={x:.4f}, apply_frame() 으로 통일하라"),
+        }
 
     def disconnect(self) -> None:
         """Turn the pump off, disconnect the arm, and (if owned) close the client.
