@@ -49,10 +49,23 @@ EFFECTOR_SETTLE = 0.5
 #     SetEndEffectorType(3|4|5)      185.540   (+78.54mm)
 #     SetEndEffectorType(0)          아무것도 안 함(현재 값 유지, 복구 안 됨)
 #     SetEndEffectorParams(0,0,0)    93mm 가 사라진다(전원 재투입하면 복구)
-# EndEffectorType 은 비휘발성이라 부팅 때 그 길이가 다시 적재된다 → 흡착으로
+# EndEffectorType 은 비휘발성이라 부팅 때 그 길이가 다시 적재된다 → 흡착·집게로
 # 저장된 기기와 레이저로 저장된 기기는 영구히 14.46mm 어긋난다. 그래서
 # '읽어서 비교'가 아니라 **연결할 때마다 단언**하는 것만이 통일 수단이다.
-FRAME_EFFECTOR_TYPE = 1        # SUCTION_CUP → 공구 길이 93.00mm
+#
+# ★ 1(흡착)과 2(집게)는 **공구 길이가 똑같다**(둘 다 93.00mm). 2026-12-08 집게가
+# 달린 2호기에서 1↔2 를 왕복시키며 확인: GetHOMEParams.x 가 **+0.0000** 으로
+# 꿈쩍도 하지 않는다. 그래서 좌표계를 맞추려고 집게 기기에 흡착(1)이라고 적을
+# 이유가 없다 — 길이가 맞는 둘 중 **어느 쪽이든 그대로 둔다**. 길이가 틀린
+# 0·3·4·5 일 때만 고친다(그때 쓸 기본값이 DEFAULT_EFFECTOR_TYPE).
+FRAME_EFFECTOR_TYPES: Tuple[int, ...] = (1, 2)   # SUCTION_CUP, GRIPPER → 93.00mm
+DEFAULT_EFFECTOR_TYPE = 1                        # 길이가 틀린 기기를 고칠 때 쓰는 값
+
+# ⚠️ 이건 **컨트롤러가 믿는** 공구 길이일 뿐, 실제로 달린 공구의 길이가 아니다.
+# 1호기는 흡착컵, 2호기는 집게인데 컨트롤러는 둘 다 93.00mm 로 계산한다. 즉
+# 좌표계를 통일해도 **물리적인 끝점은 공구가 다른 만큼 어긋난다.** 이건 소프트
+# 웨어로 알 수 없고(어떤 공구가 달렸는지 읽을 방법이 없다) 자로 재야 한다.
+FRAME_EFFECTOR_TYPE = DEFAULT_EFFECTOR_TYPE      # 하위 호환(0.2.4 에서 쓰던 이름)
 
 # -- 직각 홈값은 **기기마다 다르다** (2026-12-08 2호기에서 발견) --------------
 # HOMEParams 는 '관절 구성'이 아니라 **직교 자세**다. 그래서 "모든 관절 0°" 를
@@ -190,7 +203,9 @@ class MagicianLite:
         언제나 ``{0,0,0}``, ``GetLostStepValue`` 는 아예 없는 명령이다. 그래서
         비교가 아니라 덮어쓰기로 통일한다. **둘 다 팔을 움직이지 않는다.**
 
-        * 공구 길이 → 93.00mm (``SetEndEffectorType(1)``)
+        * 공구 길이 → 93.00mm. 이미 1(흡착)이나 2(집게)면 **그대로 둔다** — 둘은
+          길이가 같으므로(실측 +0.0000) 집게 기기에 흡착이라고 적을 이유가 없다.
+          길이가 틀린 0·3·4·5 일 때만 :data:`DEFAULT_EFFECTOR_TYPE` 로 고친다.
         * 손실 스텝 임계 → 8°(최민감)
 
         **홈값은 건드리지 않는다.** 직각 홈의 직교 좌표는 기기마다 다르므로
@@ -203,7 +218,10 @@ class MagicianLite:
             공구 종류 되읽기가 기대값과 다르면 ``RuntimeWarning`` 을 낸다.
         """
         c = self.cmds
-        c._call("SetEndEffectorType", type=FRAME_EFFECTOR_TYPE, isQueued=False)
+        before = c._call("GetEndEffectorType")
+        current = before.get("type") if isinstance(before, dict) else before
+        if current not in FRAME_EFFECTOR_TYPES:
+            c._call("SetEndEffectorType", type=DEFAULT_EFFECTOR_TYPE, isQueued=False)
         try:
             c._call("SetLostStepValue", value=LOST_STEP_DEGREES, isQueued=False)
         except Exception:  # pragma: no cover - 구형 펌웨어는 없을 수 있다
@@ -212,9 +230,10 @@ class MagicianLite:
         etype = c._call("GetEndEffectorType")
         # 되읽기가 dict 가 아니면(구형 펌웨어·가짜 클라이언트) 검증은 건너뛴다 —
         # 쓰기는 이미 나갔고, 확인 실패가 연결을 막아서는 안 된다.
-        if isinstance(etype, dict) and etype.get("type") != FRAME_EFFECTOR_TYPE:
-            warnings.warn(f"공구 종류 단언 실패: 기대 {FRAME_EFFECTOR_TYPE}, 실제 {etype}",
-                          RuntimeWarning, stacklevel=2)
+        read = etype.get("type") if isinstance(etype, dict) else etype
+        if read is not None and read not in FRAME_EFFECTOR_TYPES:
+            warnings.warn(f"공구 종류 단언 실패: 기대 {FRAME_EFFECTOR_TYPES} 중 하나, "
+                          f"실제 {etype}", RuntimeWarning, stacklevel=2)
         return {"home": home, "effector_type": etype}
 
     def measure_right_angle_home(self) -> Tuple[float, float, float, float]:
@@ -259,7 +278,8 @@ class MagicianLite:
 
         팔을 움직이지 않는다. 판정 근거는 두 가지다:
 
-        * ``GetEndEffectorType`` — 공구 길이를 정하는 값. 1 이어야 한다.
+        * ``GetEndEffectorType`` — 공구 길이를 정하는 값. 1(흡착)이나 2(집게)면
+          된다 — 둘은 길이가 같다. 0·3·4·5 는 길이가 틀리다.
         * ``GetHOMEParams`` — 직각 홈이 적혀 있으면 (x, z) 가 모듈 상단의 띠
           안에 든다. 공장 기본값은 x=200.0 / z=0.0 이라 분명히 밖이다. 기기별로
           정확한 값이 다르므로 **같은지**가 아니라 **띠 안인지**로 본다.
@@ -272,14 +292,14 @@ class MagicianLite:
             return {"home": home, "effector_type": etype, "standard": False,
                     "note": "HOMEParams 를 읽을 수 없다 — 좌표계 상태 판정 불가"}
         x, z = home["x"], home.get("z", 0.0)
-        type_ok = etype == FRAME_EFFECTOR_TYPE
+        type_ok = etype in FRAME_EFFECTOR_TYPES
         home_ok = (HOME_RIGHT_ANGLE_X_BAND[0] <= x <= HOME_RIGHT_ANGLE_X_BAND[1]
                    and HOME_RIGHT_ANGLE_Z_BAND[0] <= z <= HOME_RIGHT_ANGLE_Z_BAND[1])
         if type_ok and home_ok:
             note = "표준(공구 길이 93.00mm, 모든 축 직각 홈)"
         elif not type_ok:
-            note = (f"비표준 — 공구 종류가 {etype} 다(기대 {FRAME_EFFECTOR_TYPE}). "
-                    "apply_frame() 으로 통일하라")
+            note = (f"비표준 — 공구 종류가 {etype} 다(공구 길이가 맞는 값은 "
+                    f"{FRAME_EFFECTOR_TYPES}). apply_frame() 으로 통일하라")
         else:
             note = (f"비표준 — 홈이 직각 자세가 아니다(x={x:.4f} z={z:.4f}). "
                     "set_right_angle_home() 으로 이 기기에서 측정해 넣어라(팔이 움직인다)")

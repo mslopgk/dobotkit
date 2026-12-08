@@ -247,10 +247,37 @@ def test_apply_frame_does_not_touch_home():
     arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
     arm.apply_frame()
     assert c.find_call("Magician.SetHOMEParams") is None, "홈을 덮어썼다"
-    _, p = c.find_call("Magician.SetEndEffectorType")
-    assert p["type"] == 1
     _, p = c.find_call("Magician.SetLostStepValue")
     assert p["value"] == 8.0
+
+
+def test_apply_frame_leaves_gripper_type_alone():
+    """★ 1(흡착)·2(집게)는 공구 길이가 같다 — 집게 기기에 흡착이라고 적지 않는다.
+
+    2026-12-08 집게가 달린 2호기(DT1524100561)에서 1↔2 를 왕복시키며 확인:
+    GetHOMEParams.x 가 **+0.0000** 으로 꿈쩍도 하지 않는다.
+    """
+    for t in (1, 2):
+        c = FakeClient(results={"Magician.GetEndEffectorType": {"type": t},
+                                "Magician.GetHOMEParams": {"x": 240.7702, "y": 0,
+                                                           "z": 150.5386, "r": 0}})
+        arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+        arm.apply_frame()
+        assert c.find_call("Magician.SetEndEffectorType") is None, \
+            f"type={t} 는 길이가 맞는데 덮어썼다"
+
+
+def test_apply_frame_fixes_wrong_length_type():
+    """0·3·4·5 는 공구 길이가 틀리다 — 그때만 고친다."""
+    for t in (0, 3, 4, 5):
+        # 되읽기는 고쳐진 값이 나와야 하므로 한 번만 틀린 값을 주는 큐로 둔다.
+        c = FakeClient(results={"Magician.GetEndEffectorType": [{"type": t}, {"type": 1}],
+                                "Magician.GetHOMEParams": {"x": 185.54, "y": 0,
+                                                           "z": 0, "r": 0}})
+        arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+        arm.apply_frame()
+        _, p = c.find_call("Magician.SetEndEffectorType")
+        assert p["type"] == 1, f"type={t} 를 고치지 않았다"
 
 
 def test_set_right_angle_home_measures_then_writes():
@@ -272,12 +299,13 @@ def test_set_right_angle_home_measures_then_writes():
 
 def test_frame_report_accepts_either_unit():
     """기기별 직각 홈이 달라도 둘 다 표준으로 판정해야 한다."""
-    for x, z in ((239.2156, 149.3978), (240.7702, 150.5386)):
-        c = FakeClient(results={"Magician.GetEndEffectorType": {"type": 1},
+    # 1호기(흡착) / 2호기(집게) — 공구 종류도 길이가 맞는 둘 중 아무거나 괜찮다.
+    for (x, z), etype in (((239.2156, 149.3978), 1), ((240.7702, 150.5386), 2)):
+        c = FakeClient(results={"Magician.GetEndEffectorType": {"type": etype},
                                 "Magician.GetHOMEParams": {"x": x, "y": 0, "z": z, "r": 0}})
         arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
         r = arm.frame_report()
-        assert r["standard"] is True, f"x={x} z={z} 를 비표준으로 봤다"
+        assert r["standard"] is True, f"x={x} z={z} type={etype} 를 비표준으로 봤다"
 
 
 def test_frame_report_flags_factory_home_and_wrong_type():
