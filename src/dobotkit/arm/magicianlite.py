@@ -58,6 +58,8 @@ EFFECTOR_SETTLE = 0.5
 # 꿈쩍도 하지 않는다. 그래서 좌표계를 맞추려고 집게 기기에 흡착(1)이라고 적을
 # 이유가 없다 — 길이가 맞는 둘 중 **어느 쪽이든 그대로 둔다**. 길이가 틀린
 # 0·3·4·5 일 때만 고친다(그때 쓸 기본값이 DEFAULT_EFFECTOR_TYPE).
+# 부산과학관 수업은 펜·레이저를 아예 쓰지 않는다(사용자 확인 2026-12-08)
+# — 그래서 93mm 로 맞추는 것이 늘 옳다.
 FRAME_EFFECTOR_TYPES: Tuple[int, ...] = (1, 2)   # SUCTION_CUP, GRIPPER → 93.00mm
 DEFAULT_EFFECTOR_TYPE = 1                        # 길이가 틀린 기기를 고칠 때 쓰는 값
 
