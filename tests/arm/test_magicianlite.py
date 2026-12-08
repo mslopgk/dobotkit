@@ -318,3 +318,100 @@ def test_frame_report_flags_factory_home_and_wrong_type():
                             "Magician.GetHOMEParams": {"x": 240.7702, "y": 0, "z": 150.5386, "r": 0}})
     r = MagicianLite(port="COM8", auto_connect=False, _client=c).frame_report()
     assert r["standard"] is False and r["type_ok"] is False
+
+
+# ---- 바닥 하한 (z_floor) -----------------------------------------------------
+#
+# 2026-12-08 현장 최우선 요구: z 를 과하게 내리면 팔이 책상을 밀고 **본체가 들린다**
+# (고장 우려). 베이스가 바로 그 책상에 앉아 있으니 책상면은 로봇 좌표에서 고정된
+# 높이이고, 검증된 M1 픽앤플레이스가 z=0 에서 집는다 → z=0 이 작업면이다.
+# 예외를 던지지 않고 **잘라낸다** — 제스처 조종이 move_relative(0,0,-15) 를 손짓마다
+# 반복하므로 예외를 던지면 수업이 멈춘다.
+
+def test_move_to_clamps_below_floor():
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(200, 0, -50, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == 0.0, "바닥 아래로 내려보냈다"
+
+
+def test_move_to_keeps_z_at_and_above_floor():
+    for z in (0, 0.5, 40):
+        c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+        arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+        arm.move_to(200, 0, z, wait=False)
+        _, p = c.find_call("Magician.SetPTPCmd")
+        assert p["z"] == z, f"z={z} 를 건드렸다"
+
+
+def test_move_relative_down_is_limited_by_floor():
+    """★ 제스처 조종이 바로 이 경로다 — 내려가는 양을 바닥까지로 줄인다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetPose": {"x": 200, "y": 0, "z": 10, "r": 0,
+                                                 "jointAngle": [0, 0, 0, 0]}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_relative(0, 0, -15, wait=False)      # 10 → -5 가 될 것을 10 → 0 으로
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -10.0, f"내려가는 양을 안 줄였다: dz={p['z']}"
+
+
+def test_move_relative_at_floor_sends_nothing_when_only_down():
+    """이미 바닥인데 '내려가기만' 하는 명령이면 아무 것도 보내지 않는다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetPose": {"x": 200, "y": 0, "z": 0, "r": 0,
+                                                 "jointAngle": [0, 0, 0, 0]}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    assert arm.move_relative(0, 0, -15, wait=False) is None
+    assert c.find_call("Magician.SetPTPCmd") is None, "바닥에서 또 내려보냈다"
+
+
+def test_move_relative_at_floor_still_moves_sideways():
+    """바닥이어도 수평 성분은 살린다 — 제스처로 옆으로는 갈 수 있어야 한다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetPose": {"x": 200, "y": 0, "z": 0, "r": 0,
+                                                 "jointAngle": [0, 0, 0, 0]}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_relative(0, -15, -15, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["y"] == -15 and p["z"] == 0.0
+
+
+def test_move_relative_up_does_not_read_pose():
+    """올라가는 이동은 지금 높이를 읽지 않는다 — 제스처 반응이 느려지지 않게."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_relative(0, 0, 15, wait=False)
+    assert "Magician.GetPose" not in c.methods_called()
+
+
+def test_pick_and_place_clamps_all_three_heights():
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.pick_and_place((200, 0, -20), (180, 50, -30), z_safe=-5)
+    zs = [p["z"] for _, p in [(m, pp) for m, pp in c.calls if m == "Magician.SetPTPCmd"]]
+    assert all(z >= 0.0 for z in zs), f"바닥 아래 높이가 나갔다: {zs}"
+
+
+def test_home_with_coords_clamps_z():
+    c = FakeClient(results={"Magician.SetHOMECmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.home(200, 0, -40, 0, wait=False)
+    _, p = c.find_call("Magician.SetHOMEParams")
+    assert p["z"] == 0.0, "홈을 바닥 아래로 넣었다"
+
+
+def test_z_floor_can_be_raised_for_a_mat_and_disabled():
+    # 매트를 깔았으면 그 두께만큼 올린다.
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c, z_floor=5)
+    arm.move_to(200, 0, 2, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == 5.0
+
+    # None 이면 검사하지 않는다(책상이 아닌 곳에 세웠을 때만).
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c, z_floor=None)
+    arm.move_to(200, 0, -50, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -50

@@ -90,6 +90,22 @@ FRAME_EFFECTOR_TYPE = DEFAULT_EFFECTOR_TYPE      # 하위 호환(0.2.4 에서 �
 HOME_RIGHT_ANGLE_X_BAND: Tuple[float, float] = (235.0, 245.0)
 HOME_RIGHT_ANGLE_Z_BAND: Tuple[float, float] = (145.0, 155.0)
 
+# -- 바닥 하한 (2026-12-08 현장 최우선 요구) ---------------------------------
+# 증상: z 를 과하게 내리면 팔이 책상을 밀고, 그 반작용으로 **본체가 들린다**(고장 우려).
+#
+# 왜 소프트웨어로 막을 수 있는가 — 베이스가 **바로 그 책상에 앉아 있다**. 그래서
+# 책상면은 로봇 좌표계에서 **고정된 높이**이고, 기기마다 달라지지 않는다(저장된 링크
+# 상수 차이로 1.5mm 급만 흔들린다). 검증된 M1 픽앤플레이스가 **z = 0 에서 집는다**
+# — 즉 z=0 이 작업면이고, 그보다 아래는 책상을 누르는 것이다.
+#
+# 컨트롤러에는 이 한계를 넣을 자리가 없다(`SetSafeApproachParams` 는 code 170 부재,
+# 작업공간 경보 34 는 관절 한계일 뿐 책상면을 모른다). 그래서 라이브러리가 막는다.
+#
+# ★ 예외를 던지지 않고 **잘라낸다(clamp)**. 가장 위험한 쓰임이 제스처 조종
+# (`move_relative(0, 0, -15)` 를 손짓마다 반복 — M2 텔레오퍼레이션)인데, 거기서
+# 예외를 던지면 수업이 멈춘다. 잘라내면 팔은 바닥에서 서고 학생은 경고를 본다.
+Z_FLOOR_DEFAULT = 0.0
+
 # 손실 스텝 감지 임계(도). 설정 범위 8~15, 작을수록 민감 → 최민감으로 고정.
 # getter 가 없다(GetLostStepValue → code 170). 이것도 단언만 가능하다.
 LOST_STEP_DEGREES = 8.0
@@ -116,6 +132,7 @@ class MagicianLite:
         auto_connect: bool = True,
         auto_clear_alarms: bool = True,
         normalize_frame: bool = True,
+        z_floor: Optional[float] = Z_FLOOR_DEFAULT,
         speed: Optional[float] = 50,
         _client: Optional[Any] = None,
     ) -> None:
@@ -159,6 +176,10 @@ class MagicianLite:
         self._port = port
         self.auto_clear_alarms = bool(auto_clear_alarms)
         self.normalize_frame = bool(normalize_frame)
+        # 바닥 하한. None 이면 검사하지 않는다(책상이 아닌 곳에 세웠을 때만 쓸 것).
+        # 매트를 깔았으면 그 두께만큼 올려라 — 예: 3mm 매트면 z_floor=3.
+        self.z_floor = None if z_floor is None else float(z_floor)
+        self._z_floor_warned = False
         self._speed = speed
         self._alarm_settle = 0.3       # 해제 뒤 되읽기까지 기다리는 시간(초)
         self._reported: set = set()    # 이미 알린 '안 풀리는' 경보 코드
@@ -558,9 +579,29 @@ class MagicianLite:
             y = y if y is not None else float(cur.get("y", 0))
             z = z if z is not None else float(cur.get("z", 0))
             r = r if r is not None else float(cur.get("r", 0))
+        # 홈도 바닥 아래로는 못 넣는다 — 원점복귀마다 책상을 찍게 된다.
+        z = self._clamp_z(z, "home")
         self.cmds.set_home_params(x, y, z, r, queued=True)
 
     # -- moves -----------------------------------------------------------------
+
+    def _clamp_z(self, z: float, what: str = "이동") -> float:
+        """바닥 하한보다 낮은 z 를 하한으로 **잘라낸다**. 예외는 던지지 않는다.
+
+        왜 잘라내는가는 모듈 상단 :data:`Z_FLOOR_DEFAULT` 주석에 적어 뒀다.
+        경고는 **처음 한 번만** 낸다 — 제스처 조종은 1초에 여러 번 부르므로
+        매번 찍으면 출력창이 경고로 덮여 정작 학생 코드의 출력이 안 보인다.
+        """
+        if self.z_floor is None or z >= self.z_floor:
+            return z
+        if not self._z_floor_warned:
+            self._z_floor_warned = True
+            _say("%s: z=%.1f 는 바닥(%.1f)보다 낮아서 바닥에서 멈춥니다. "
+                 "더 내려가면 팔이 책상을 밀어 본체가 들립니다. "
+                 "책상이 아닌 곳에 세웠거나 매트를 깔았으면 "
+                 "MagicianLite(z_floor=...) 로 바꾸세요."
+                 % (what, z, self.z_floor))
+        return self.z_floor
 
     def move_to(
         self, x: float, y: float, z: float, r: float = 0, *,
@@ -573,6 +614,7 @@ class MagicianLite:
         여러 점을 멈춤 없이 이어 가고 싶을 때만 ``wait=False``(큐에만 넣고 바로 반환).
         """
         self._auto_clear()
+        z = self._clamp_z(z, "move_to")
         idx = self.cmds.set_ptp_cmd(mode, x, y, z, r, queued=True, wait_finish=wait)
         if wait:
             self._auto_clear()  # 한계에 걸려 끝났으면 다음 줄이 막히지 않게
@@ -581,8 +623,24 @@ class MagicianLite:
     def move_relative(
         self, dx: float = 0, dy: float = 0, dz: float = 0, dr: float = 0, *, wait: bool = True
     ) -> Optional[int]:
-        """Move by a relative Cartesian offset (straight-line increment). 기본으로 기다린다."""
+        """Move by a relative Cartesian offset (straight-line increment). 기본으로 기다린다.
+
+        ★ 내려가는 이동(``dz < 0``)일 때만 지금 높이를 읽어 **바닥 하한**에 맞춰
+        ``dz`` 를 줄인다. 이게 가장 중요한 지점이다 — 제스처 조종이
+        ``move_relative(0, 0, -15)`` 를 손짓마다 반복하므로, 하한이 없으면 z 가
+        끝없이 내려가 팔이 책상을 밀고 본체가 들린다. 올라가는 이동은 읽지 않는다
+        (제스처 반응이 느려지지 않게).
+        """
         self._auto_clear()
+        if dz < 0 and self.z_floor is not None:
+            here = self.cmds.get_pose()
+            if isinstance(here, dict) and "z" in here:
+                allowed = self._clamp_z(here["z"] + dz, "move_relative") - here["z"]
+                dz = min(0.0, allowed)
+                if dz == 0.0:
+                    # 이미 바닥이다. 수평 성분만 남으면 그것만 보낸다.
+                    if dx == 0 and dy == 0 and dr == 0:
+                        return None
         idx = self.cmds.set_ptp_cmd(
             PTPMode.MOVL_XYZ_INC, dx, dy, dz, dr, queued=True, wait_finish=wait
         )
@@ -659,6 +717,9 @@ class MagicianLite:
         self._auto_clear()
         sx, sy, sz = src
         dx, dy, dz = dst
+        sz = self._clamp_z(sz, "pick_and_place 집는 높이")
+        dz = self._clamp_z(dz, "pick_and_place 놓는 높이")
+        z_safe = self._clamp_z(z_safe, "pick_and_place 이동 높이")
         m = PTPMode.MOVL_XYZ
         self.cmds.set_ptp_cmd(m, sx, sy, z_safe, 0, wait_finish=True)
         self.cmds.set_ptp_cmd(m, sx, sy, sz, 0, wait_finish=True)
