@@ -232,3 +232,61 @@ def test_pick_port_skips_bluetooth_serial_links():
 def test_pick_port_all_bluetooth_falls_back_to_first():
     from dobotkit.arm.magicianlite import _pick_port
     assert _pick_port([{"description": "Bluetooth link", "portName": "COM3"}]) == "COM3"
+
+
+# ---- 좌표계 통일 (apply_frame / set_right_angle_home / frame_report) -------
+#
+# 2026-12-08 2호기(DT1524100561)에서 확인: 직각 홈의 직교 좌표는 **기기마다 다르다**
+# (1호기 x=239.2156 / 2호기 x=240.7702, 펌웨어는 둘 다 2.0.8). 그래서 연결할 때
+# 공통 상수로 홈을 덮어쓰면 그 기기의 관절이 직각이 아니게 된다.
+
+def test_apply_frame_does_not_touch_home():
+    """★ 연결할 때 홈을 **건드리지 않는다** — 직각 홈값은 기기마다 다르다."""
+    c = FakeClient(results={"Magician.GetEndEffectorType": {"type": 1},
+                            "Magician.GetHOMEParams": {"x": 200.0, "y": 0, "z": 0, "r": 0}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.apply_frame()
+    assert c.find_call("Magician.SetHOMEParams") is None, "홈을 덮어썼다"
+    _, p = c.find_call("Magician.SetEndEffectorType")
+    assert p["type"] == 1
+    _, p = c.find_call("Magician.SetLostStepValue")
+    assert p["value"] == 8.0
+
+
+def test_set_right_angle_home_measures_then_writes():
+    """관절 0° 로 보내 **그 기기에서 읽은** 좌표를 홈으로 기록한다."""
+    pose = {"x": 240.7702, "y": 0.0, "z": 150.5386, "r": 0.0,
+            "jointAngle": [0, 0, 0, 0]}
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetPose": pose,
+                            "Magician.GetHOMEParams": pose})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    out = arm.set_right_angle_home()
+    _, ptp = c.find_call("Magician.SetPTPCmd")
+    assert ptp["ptpMode"] == 4, "관절공간 이동(MOVJ_ANGLE)이 아니다"
+    assert (ptp["x"], ptp["y"], ptp["z"], ptp["r"]) == (0, 0, 0, 0)
+    _, home = c.find_call("Magician.SetHOMEParams")
+    assert abs(home["x"] - 240.7702) < 1e-6 and abs(home["z"] - 150.5386) < 1e-6
+    assert out["measured"] == (240.7702, 0.0, 150.5386, 0.0)
+
+
+def test_frame_report_accepts_either_unit():
+    """기기별 직각 홈이 달라도 둘 다 표준으로 판정해야 한다."""
+    for x, z in ((239.2156, 149.3978), (240.7702, 150.5386)):
+        c = FakeClient(results={"Magician.GetEndEffectorType": {"type": 1},
+                                "Magician.GetHOMEParams": {"x": x, "y": 0, "z": z, "r": 0}})
+        arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+        r = arm.frame_report()
+        assert r["standard"] is True, f"x={x} z={z} 를 비표준으로 봤다"
+
+
+def test_frame_report_flags_factory_home_and_wrong_type():
+    c = FakeClient(results={"Magician.GetEndEffectorType": {"type": 1},
+                            "Magician.GetHOMEParams": {"x": 200.0, "y": 0, "z": 0.0, "r": 0}})
+    r = MagicianLite(port="COM8", auto_connect=False, _client=c).frame_report()
+    assert r["standard"] is False and r["type_ok"] is True and r["home_ok"] is False
+
+    c = FakeClient(results={"Magician.GetEndEffectorType": {"type": 3},
+                            "Magician.GetHOMEParams": {"x": 240.7702, "y": 0, "z": 150.5386, "r": 0}})
+    r = MagicianLite(port="COM8", auto_connect=False, _client=c).frame_report()
+    assert r["standard"] is False and r["type_ok"] is False

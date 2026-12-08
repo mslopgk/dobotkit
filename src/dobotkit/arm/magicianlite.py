@@ -54,10 +54,26 @@ EFFECTOR_SETTLE = 0.5
 # '읽어서 비교'가 아니라 **연결할 때마다 단언**하는 것만이 통일 수단이다.
 FRAME_EFFECTOR_TYPE = 1        # SUCTION_CUP → 공구 길이 93.00mm
 
-# 모든 관절이 0°(= 모든 축 직각)인 자세의 직교 좌표. 위 공구 길이에서 실측.
-# HOMEParams 는 '관절 구성'이 아니라 **직교 자세**라서, 저장된 공구 길이가
-# 다르면 같은 물리 자세가 다른 수치로 보고된다. 반드시 위 타입과 함께 쓸 것.
-HOME_RIGHT_ANGLE: Tuple[float, float, float, float] = (239.2156, 0.0, 149.3978, 0.0)
+# -- 직각 홈값은 **기기마다 다르다** (2026-12-08 2호기에서 발견) --------------
+# HOMEParams 는 '관절 구성'이 아니라 **직교 자세**다. 그래서 "모든 관절 0°" 를
+# 홈으로 쓰려면 그 자세의 직교 좌표를 알아야 하는데, 그 좌표가 기기별로 다르다.
+# 펌웨어가 같아도(둘 다 2.0.8) 컨트롤러에 저장된 링크 길이가 다르기 때문이다.
+# 고정 공구 길이 93.00mm 에서 r = X0 + L1·sin(J2) + L2·cos(J3) 를 적합한 결과
+# (두 기기 모두 RMS 0.0000mm — 이게 컨트롤러의 내부 모델이다):
+#
+#     기기            X0       L1        L2        관절 0° 자세 (x, z)
+#     DT1524100322  93.000   150.289   146.216    239.2156, 149.3978
+#     DT1524100561  92.9999  150.6574  147.7704   240.7702, 150.5386
+#
+# → L2 가 1.55mm 다르고, 그만큼 직각 홈의 x 도 다르다. **한 기기에서 읽은 값을
+# 다른 기기에 적어 넣으면 그 기기의 관절은 직각이 아니다.** 그래서 직각 홈은
+# 상수로 박지 않고 :meth:`set_right_angle_home` 으로 기기마다 측정해서 쓴다.
+#
+# 아래 두 띠는 "직각 홈이 적혀 있는가" 를 **움직이지 않고** 판정하기 위한 것이다
+# (공장 기본값은 x=200.0 / z=0.0 이라 멀찍이 구분된다). 기기가 늘어 이 띠를
+# 벗어나면 띠를 넓히지 말고 위 표에 기기를 추가하고 근거를 함께 적어라.
+HOME_RIGHT_ANGLE_X_BAND: Tuple[float, float] = (235.0, 245.0)
+HOME_RIGHT_ANGLE_Z_BAND: Tuple[float, float] = (145.0, 155.0)
 
 # 손실 스텝 감지 임계(도). 설정 범위 8~15, 작을수록 민감 → 최민감으로 고정.
 # getter 가 없다(GetLostStepValue → code 170). 이것도 단언만 가능하다.
@@ -168,24 +184,26 @@ class MagicianLite:
                           RuntimeWarning, stacklevel=2)
 
     def apply_frame(self) -> dict:
-        """좌표계를 전 기기 공통값으로 **단언**한다 (연결할 때 자동 호출).
+        """공구 길이와 손실 스텝 임계를 **단언**한다 (연결할 때 자동 호출).
 
-        Lite 는 이 세 값을 읽어서 확인할 방법이 없다 — ``GetEndEffectorParams``
-        는 언제나 ``{0,0,0}``, ``GetLostStepValue`` 는 아예 없는 명령이다. 그래서
-        비교가 아니라 덮어쓰기로 통일한다. 셋 다 팔을 움직이지 않는다.
+        Lite 는 이 둘을 읽어서 확인할 방법이 없다 — ``GetEndEffectorParams`` 는
+        언제나 ``{0,0,0}``, ``GetLostStepValue`` 는 아예 없는 명령이다. 그래서
+        비교가 아니라 덮어쓰기로 통일한다. **둘 다 팔을 움직이지 않는다.**
 
         * 공구 길이 → 93.00mm (``SetEndEffectorType(1)``)
-        * 홈 → 모든 관절 0°(모든 축 직각) 자세의 직교 좌표
         * 손실 스텝 임계 → 8°(최민감)
+
+        **홈값은 건드리지 않는다.** 직각 홈의 직교 좌표는 기기마다 다르므로
+        (모듈 상단 표 참고) 여기서 쓸 수 있는 공통 상수가 없다. 홈은 기기마다
+        한 번 :meth:`set_right_angle_home` 으로 측정해 넣어라 — 그건 팔이
+        움직이는 작업이라서 연결할 때 자동으로 하면 위험하다.
 
         Returns:
             ``{"home": GetHOMEParams 되읽기, "effector_type": 되읽기}``.
-            되읽기가 기대값과 다르면 ``RuntimeWarning`` 을 낸다.
+            공구 종류 되읽기가 기대값과 다르면 ``RuntimeWarning`` 을 낸다.
         """
         c = self.cmds
         c._call("SetEndEffectorType", type=FRAME_EFFECTOR_TYPE, isQueued=False)
-        x, y, z, r = HOME_RIGHT_ANGLE
-        c._call("SetHOMEParams", x=x, y=y, z=z, r=r, isQueued=False)
         try:
             c._call("SetLostStepValue", value=LOST_STEP_DEGREES, isQueued=False)
         except Exception:  # pragma: no cover - 구형 펌웨어는 없을 수 있다
@@ -194,17 +212,57 @@ class MagicianLite:
         etype = c._call("GetEndEffectorType")
         # 되읽기가 dict 가 아니면(구형 펌웨어·가짜 클라이언트) 검증은 건너뛴다 —
         # 쓰기는 이미 나갔고, 확인 실패가 연결을 막아서는 안 된다.
-        if isinstance(home, dict):
-            if abs(home.get("x", x) - x) > 0.01 or abs(home.get("z", z) - z) > 0.01:
-                warnings.warn(f"홈값 단언 실패: 기대 x={x} z={z}, 실제 {home}",
-                              RuntimeWarning, stacklevel=2)
+        if isinstance(etype, dict) and etype.get("type") != FRAME_EFFECTOR_TYPE:
+            warnings.warn(f"공구 종류 단언 실패: 기대 {FRAME_EFFECTOR_TYPE}, 실제 {etype}",
+                          RuntimeWarning, stacklevel=2)
         return {"home": home, "effector_type": etype}
+
+    def measure_right_angle_home(self) -> Tuple[float, float, float, float]:
+        """모든 관절을 0°(모든 축 직각)로 보내고 그 자리의 직교 좌표를 읽는다.
+
+        **팔이 움직인다.** 관절공간 이동(``MOVJ_ANGLE``)이라 직교 역기구학을
+        거치지 않으므로, 컨트롤러가 자기 내부 모델로 계산한 직각 자세의 좌표를
+        그대로 알려 준다 — 기기별 링크 길이 차이가 자동으로 반영된다.
+
+        Returns:
+            ``(x, y, z, r)``.
+        """
+        c = self.cmds
+        c.set_ptp_cmd(int(PTPMode.MOVJ_ANGLE), 0, 0, 0, 0, wait_finish=True)
+        p = c._call("GetPose", isQueued=False)
+        if not isinstance(p, dict) or "x" not in p:
+            raise RuntimeError(f"GetPose 를 읽을 수 없다: {p!r}")
+        return (p["x"], p["y"], p["z"], p["r"])
+
+    def set_right_angle_home(self) -> dict:
+        """이 기기의 직각 자세를 측정해 **홈값으로 기록**한다. 기기당 한 번.
+
+        **팔이 움직인다.** :meth:`measure_right_angle_home` 으로 재서
+        ``SetHOMEParams`` 에 넣고 되읽어 확인한다. 이후 ``home()``(원점복귀)은
+        모든 관절을 0° 로 되돌린다.
+
+        Returns:
+            ``{"measured": (x,y,z,r), "home": 되읽기}``.
+        """
+        x, y, z, r = self.measure_right_angle_home()
+        c = self.cmds
+        c._call("SetHOMEParams", x=x, y=y, z=z, r=r, isQueued=False)
+        home = c._call("GetHOMEParams")
+        if isinstance(home, dict) and (abs(home.get("x", x) - x) > 0.01
+                                       or abs(home.get("z", z) - z) > 0.01):
+            warnings.warn(f"홈값 기록 실패: 기대 x={x} z={z}, 실제 {home}",
+                          RuntimeWarning, stacklevel=2)
+        return {"measured": (x, y, z, r), "home": home}
 
     def frame_report(self) -> dict:
         """지금 이 팔의 좌표계 상태를 읽어 사람이 읽을 판정과 함께 돌려준다.
 
-        ``GetHOMEParams.x`` 가 유일한 단서다 — 공구 길이가 직교 변환에 들어가므로,
-        저장된 홈 자세를 읽으면 현재 공구 길이가 드러난다.
+        팔을 움직이지 않는다. 판정 근거는 두 가지다:
+
+        * ``GetEndEffectorType`` — 공구 길이를 정하는 값. 1 이어야 한다.
+        * ``GetHOMEParams`` — 직각 홈이 적혀 있으면 (x, z) 가 모듈 상단의 띠
+          안에 든다. 공장 기본값은 x=200.0 / z=0.0 이라 분명히 밖이다. 기기별로
+          정확한 값이 다르므로 **같은지**가 아니라 **띠 안인지**로 본다.
         """
         c = self.cmds
         home = c._call("GetHOMEParams")
@@ -213,14 +271,25 @@ class MagicianLite:
         if not isinstance(home, dict) or "x" not in home:
             return {"home": home, "effector_type": etype, "standard": False,
                     "note": "HOMEParams 를 읽을 수 없다 — 좌표계 상태 판정 불가"}
-        x = home["x"]
-        matches = abs(x - HOME_RIGHT_ANGLE[0]) < 0.01
+        x, z = home["x"], home.get("z", 0.0)
+        type_ok = etype == FRAME_EFFECTOR_TYPE
+        home_ok = (HOME_RIGHT_ANGLE_X_BAND[0] <= x <= HOME_RIGHT_ANGLE_X_BAND[1]
+                   and HOME_RIGHT_ANGLE_Z_BAND[0] <= z <= HOME_RIGHT_ANGLE_Z_BAND[1])
+        if type_ok and home_ok:
+            note = "표준(공구 길이 93.00mm, 모든 축 직각 홈)"
+        elif not type_ok:
+            note = (f"비표준 — 공구 종류가 {etype} 다(기대 {FRAME_EFFECTOR_TYPE}). "
+                    "apply_frame() 으로 통일하라")
+        else:
+            note = (f"비표준 — 홈이 직각 자세가 아니다(x={x:.4f} z={z:.4f}). "
+                    "set_right_angle_home() 으로 이 기기에서 측정해 넣어라(팔이 움직인다)")
         return {
             "home": home,
             "effector_type": etype,
-            "standard": matches,
-            "note": ("표준(공구 길이 93.00mm, 모든 축 직각 홈)" if matches
-                     else f"비표준 — HOMEParams.x={x:.4f}, apply_frame() 으로 통일하라"),
+            "standard": bool(type_ok and home_ok),
+            "type_ok": bool(type_ok),
+            "home_ok": bool(home_ok),
+            "note": note,
         }
 
     def disconnect(self) -> None:
