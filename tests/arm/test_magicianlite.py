@@ -415,3 +415,66 @@ def test_z_floor_can_be_raised_for_a_mat_and_disabled():
     arm.move_to(200, 0, -50, wait=False)
     _, p = c.find_call("Magician.SetPTPCmd")
     assert p["z"] == -50
+
+
+# ---- 공구별 바닥 하한 (2026-12-09 1호기 실측으로 확정) ----------------------
+#
+# 컨트롤러는 흡착컵과 집게를 둘 다 93.00mm 로 계산하지만 실제 길이가 다르다. 그래서
+# '명령 z 가 얼마일 때 공구 끝이 책상에 닿는가' 가 공구마다 다르다:
+#   집게(type 2)   0   — M1 실측 2026-11-27 (매트 위)
+#   흡착(type 1) -50   — 1호기 실측 2026-12-09, x=230 에서 ±1mm
+# 흡착에 하한 0 을 걸면 작업면보다 50mm 위에서 막혀 **집기가 아예 안 된다.**
+
+def test_z_floor_auto_picks_suction_floor():
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(230, 0, -40, wait=False)           # 흡착 작업면 위 → 통과해야 한다
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -40, "흡착인데 -40 을 막았다 — 집기가 안 된다"
+    assert arm.z_floor == -50.0
+
+
+def test_z_floor_auto_picks_gripper_floor():
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 2}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(230, 0, -40, wait=False)           # 집게 작업면 아래 → 잘려야 한다
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == 0.0, "집게인데 -40 을 통과시켰다 — 책상을 민다"
+    assert arm.z_floor == 0.0
+
+
+def test_z_floor_auto_falls_back_safely_when_tool_unreadable():
+    """공구를 못 읽으면 **안전한 쪽**(높은 쪽)으로 간다 — 집기가 안 되는 게 낫다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 7}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(230, 0, -40, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == 0.0
+    assert arm.z_floor == 0.0
+
+
+def test_explicit_z_floor_beats_auto():
+    """매트를 깔았을 때처럼 직접 준 값이 공구 표보다 우선한다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 1}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c, z_floor=-47)
+    arm.move_to(230, 0, -50, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -47.0
+    assert "Magician.GetEndEffectorType" not in c.methods_called(), \
+        "직접 값을 줬는데 공구를 읽었다"
+
+
+def test_suction_relative_descent_stops_at_suction_floor():
+    """★ 제스처 조종 + 흡착 — 하한이 -50 이어야 바닥까지 내려갈 수 있다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 1},
+                            "Magician.GetPose": {"x": 230, "y": 0, "z": -45, "r": 0,
+                                                 "jointAngle": [0, 0, 0, 0]}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_relative(0, 0, -15, wait=False)       # -45 → -60 이 될 것을 -50 까지만
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -5.0, f"흡착 하한까지 못 내려갔다: dz={p['z']}"

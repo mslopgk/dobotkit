@@ -104,7 +104,39 @@ HOME_RIGHT_ANGLE_Z_BAND: Tuple[float, float] = (145.0, 155.0)
 # ★ 예외를 던지지 않고 **잘라낸다(clamp)**. 가장 위험한 쓰임이 제스처 조종
 # (`move_relative(0, 0, -15)` 를 손짓마다 반복 — M2 텔레오퍼레이션)인데, 거기서
 # 예외를 던지면 수업이 멈춘다. 잘라내면 팔은 바닥에서 서고 학생은 경고를 본다.
-Z_FLOOR_DEFAULT = 0.0
+# ★ 하한은 **공구마다 다르다** (2026-12-09 1호기 실측으로 확정).
+# 컨트롤러는 흡착컵과 집게를 **둘 다 93.00mm** 로 계산하지만 실제 길이가 다르다.
+# 그래서 '명령 z 가 얼마일 때 공구 끝이 책상에 닿는가' 가 공구마다 다르다:
+#
+#     공구            작업면(명령 z)   근거
+#     집게 (type 2)        0          M1 픽앤플레이스 실측 2026-11-27 (매트 위)
+#     흡착 (type 1)      -50          1호기 실측 2026-12-09, x=230 에서 ±1mm
+#
+# → **흡착컵은 컨트롤러가 믿는 93mm 보다 ~50mm 짧다.** 같은 좌표를 쳤을 때 두 기기의
+#   끝점이 그만큼 어긋난다(어제 찾은 링크 상수 차이 1.5mm 와는 차원이 다르다).
+#
+# ⚠️ 두 값의 기준이 완전히 같지는 않다 — 집게 0 은 **매트 위**, 흡착 -50 은 **맨 책상**
+# 이고 다른 날 다른 기기에서 쟀다. 한 기기에 두 공구를 번갈아 끼워 같은 자리에서 재는
+# 것이 가장 깨끗하지만 현장 사정으로 못 했다. 매트를 깔면 그 두께만큼 올려라
+# (`MagicianLite(z_floor=...)`).
+#
+# ★ 하한의 '모양' 은 **평면 하나**가 맞다. 팔이 닿을 수 있는 최저 z 는 x 에 따라 크게
+# 달라지지만(x=150 에서 -3, x=200 에서 -30, x=230 에서 -55 쯤 — 앞으로 나올수록 깊다),
+# 막아야 하는 **책상은 수평 평면**이다. x 가 작으면 팔이 책상에 닿지도 못하고, 앞으로
+# 나올 때만 닿는데, 평면 하한이 그 경우를 정확히 덮는다.
+Z_FLOOR_BY_TOOL = {
+    1: -50.0,   # SUCTION_CUP
+    2: 0.0,     # GRIPPER
+}
+
+# 공구 종류를 읽지 못했을 때 쓰는 값. **안전한 쪽(높은 쪽)으로** 둔다 — 틀렸을 때
+# 집기가 안 되는 것이 팔이 책상을 미는 것보다 낫다.
+Z_FLOOR_FALLBACK = 0.0
+
+Z_FLOOR_DEFAULT = Z_FLOOR_FALLBACK   # 하위 호환(0.2.6 에서 쓰던 이름)
+
+# `z_floor=` 를 아예 주지 않았다는 표시. None 은 '검사하지 마라' 라는 뜻이라 쓸 수 없다.
+_Z_FLOOR_AUTO = "auto"
 
 # 손실 스텝 감지 임계(도). 설정 범위 8~15, 작을수록 민감 → 최민감으로 고정.
 # getter 가 없다(GetLostStepValue → code 170). 이것도 단언만 가능하다.
@@ -132,7 +164,7 @@ class MagicianLite:
         auto_connect: bool = True,
         auto_clear_alarms: bool = True,
         normalize_frame: bool = True,
-        z_floor: Optional[float] = Z_FLOOR_DEFAULT,
+        z_floor: Any = _Z_FLOOR_AUTO,
         speed: Optional[float] = 50,
         _client: Optional[Any] = None,
     ) -> None:
@@ -176,9 +208,10 @@ class MagicianLite:
         self._port = port
         self.auto_clear_alarms = bool(auto_clear_alarms)
         self.normalize_frame = bool(normalize_frame)
-        # 바닥 하한. None 이면 검사하지 않는다(책상이 아닌 곳에 세웠을 때만 쓸 것).
-        # 매트를 깔았으면 그 두께만큼 올려라 — 예: 3mm 매트면 z_floor=3.
-        self.z_floor = None if z_floor is None else float(z_floor)
+        # 바닥 하한. 기본은 "auto" — 처음 쓸 때 공구 종류를 읽어 Z_FLOOR_BY_TOOL 에서
+        # 고른다. 숫자를 주면 그 값으로 고정하고, None 이면 검사하지 않는다(책상이 아닌
+        # 곳에 세웠을 때만 쓸 것). 매트를 깔았으면 그 두께만큼 올려라 — 3mm 매트면 -47.
+        self.z_floor = z_floor if (z_floor is None or z_floor == _Z_FLOOR_AUTO) else float(z_floor)
         self._z_floor_warned = False
         self._speed = speed
         self._alarm_settle = 0.3       # 해제 뒤 되읽기까지 기다리는 시간(초)
@@ -585,23 +618,48 @@ class MagicianLite:
 
     # -- moves -----------------------------------------------------------------
 
+    def _resolve_z_floor(self) -> Optional[float]:
+        """``z_floor="auto"`` 를 공구 종류로 풀어 숫자로 바꾼다 (한 번만).
+
+        왜 생성자가 아니라 **처음 쓸 때** 푸는가 — ``auto_connect=False`` 로 만들어
+        두고 나중에 연결하는 쓰임이 있어서, 생성 시점에는 공구를 읽을 수 없다.
+        """
+        if self.z_floor != _Z_FLOOR_AUTO:
+            return self.z_floor
+        tool = None
+        try:
+            got = self.cmds._call("GetEndEffectorType", isQueued=False)
+            tool = got.get("type") if isinstance(got, dict) else got
+        except Exception:  # pragma: no cover - 못 읽으면 안전한 쪽으로 간다
+            tool = None
+        if tool in Z_FLOOR_BY_TOOL:
+            self.z_floor = Z_FLOOR_BY_TOOL[tool]
+        else:
+            self.z_floor = Z_FLOOR_FALLBACK
+            _say("공구 종류를 읽지 못해(%r) 바닥 하한을 안전한 쪽 %.1f 로 둡니다. "
+                 "흡착컵이면 집기가 안 될 수 있으니 MagicianLite(z_floor=-50) 처럼 "
+                 "직접 주세요." % (tool, self.z_floor))
+        return self.z_floor
+
     def _clamp_z(self, z: float, what: str = "이동") -> float:
         """바닥 하한보다 낮은 z 를 하한으로 **잘라낸다**. 예외는 던지지 않는다.
 
-        왜 잘라내는가는 모듈 상단 :data:`Z_FLOOR_DEFAULT` 주석에 적어 뒀다.
+        왜 잘라내는가와 공구별 값은 모듈 상단 :data:`Z_FLOOR_BY_TOOL` 주석에 적어 뒀다.
         경고는 **처음 한 번만** 낸다 — 제스처 조종은 1초에 여러 번 부르므로
         매번 찍으면 출력창이 경고로 덮여 정작 학생 코드의 출력이 안 보인다.
         """
-        if self.z_floor is None or z >= self.z_floor:
+        floor = self._resolve_z_floor()
+        if floor is None or z >= floor:
             return z
+        self.z_floor = floor
         if not self._z_floor_warned:
             self._z_floor_warned = True
             _say("%s: z=%.1f 는 바닥(%.1f)보다 낮아서 바닥에서 멈춥니다. "
                  "더 내려가면 팔이 책상을 밀어 본체가 들립니다. "
                  "책상이 아닌 곳에 세웠거나 매트를 깔았으면 "
                  "MagicianLite(z_floor=...) 로 바꾸세요."
-                 % (what, z, self.z_floor))
-        return self.z_floor
+                 % (what, z, floor))
+        return floor
 
     def move_to(
         self, x: float, y: float, z: float, r: float = 0, *,
@@ -632,7 +690,7 @@ class MagicianLite:
         (제스처 반응이 느려지지 않게).
         """
         self._auto_clear()
-        if dz < 0 and self.z_floor is not None:
+        if dz < 0 and self._resolve_z_floor() is not None:
             here = self.cmds.get_pose()
             if isinstance(here, dict) and "z" in here:
                 allowed = self._clamp_z(here["z"] + dz, "move_relative") - here["z"]
