@@ -61,6 +61,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for type checkers, not at ru
 # bare ``import dobotkit`` never pulls in ``websockets``.
 _LAZY = {
     "MagicianLite": ("dobotkit.arm.magicianlite", "MagicianLite"),
+    "MagicianE6": ("dobotkit.arm.magiciane6", "MagicianE6"),
     "MagicianGO": ("dobotkit.go.magiciango", "MagicianGO"),
 }
 
@@ -84,6 +85,7 @@ __all__ = [
     "DobotValueError",
     # lazy device classes
     "MagicianLite",
+    "MagicianE6",
     "MagicianGO",
 ]
 

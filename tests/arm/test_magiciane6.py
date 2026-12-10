@@ -846,6 +846,30 @@ def test_both_arms_are_exported_from_the_subpackage():
     assert arm_pkg.MagicianE6 is MagicianE6
 
 
+def test_e6_is_reachable_from_the_top_level_package():
+    """★ 수업 코드와 AI 스킬이 쓰는 모양은 `dobotkit.MagicianE6` 다.
+
+    서브패키지(dobotkit.arm)에만 등록하면 이게 AttributeError 로 죽는다. 실제로
+    0.3.0 을 PyPI 에 올리기 직전에 그 상태였고, 휠을 격리 설치해 보고서야 잡았다 --
+    서브패키지만 보던 위 테스트는 통과했다. 그래서 **최상위**를 따로 본다.
+    """
+    import dobotkit
+    assert hasattr(dobotkit, "MagicianE6"), \
+        "dobotkit.MagicianE6 가 없다 -- dobotkit/__init__.py 의 _LAZY 에 빠졌다"
+    assert dobotkit.MagicianE6 is MagicianE6
+    assert "MagicianE6" in dobotkit.__all__
+
+    # 스킬이 AI 에게 가르치는 확인 방법이 실제로 True 를 줘야 한다.
+    assert hasattr(dobotkit, "MagicianE6") is True
+
+
+def test_top_level_still_exposes_the_other_machines():
+    """E6 를 넣다가 기존 이름을 떨어뜨리지 않았는지."""
+    import dobotkit
+    for name in ("MagicianLite", "MagicianGO"):
+        assert name in dobotkit.__all__ and hasattr(dobotkit, name), name
+
+
 def test_differences_from_the_lite_are_written_down():
     """'완전히 같다' 고 말하지 않기 위한 목록. 비어 있으면 문서가 거짓이 된다."""
     assert len(LITE_DIFFERENCES) >= 3
