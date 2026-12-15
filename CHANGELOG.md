@@ -7,26 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-15
-
-### Fixed
-
-- **이미 열린 장치면 연결을 성공으로 본다 — 학생 코드만 죽던 것.**
-  국립부산과학관 현장에서 A2 틱택토가 아예 열리지 않았다::
-
-      DobotLinkError ... 'ConnectDobot': {'code': 6, 'message':
-      'An error occurred while attempting to open an already opened device'}
-
-  DobotLink 는 한 로봇을 한 쪽만 쥔다. 로봇 탭이 이미 열어 둔 상태이거나 앞 실행이
-  남긴 연결이 있으면 이 오류가 나는데, **장치는 이미 열려 있으므로 그냥 쓰면 된다.**
-  BlockPy 의 로봇 탭(``robot_bridge.py`` 의 ``_connect_tolerant``)은 진작 그렇게 하고
-  있었고, 그래서 패널은 멀쩡히 움직이는데 학생 코드만 죽었다. 그 관용 처리를
-  라이브러리 안으로 옮겨 모든 호출자가 같은 혜택을 받게 한다.
-
-  ``already`` 가 아닌 오류는 그대로 올린다 — 포트가 틀렸거나 DobotLink 가 꺼진 것은
-  진짜 알려야 할 고장이다.
-
-
 ## [0.3.0] - 2026-12-10
 
 ### Added
