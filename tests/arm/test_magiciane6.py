@@ -132,6 +132,10 @@ def make(**kw):
     else:
         for k in sock_keys:
             kw.pop(k, None)
+    # 와이어 형식·상태읽기 검사는 바닥 하한과 무관해야 한다. 기본값(실측 87)을 그대로
+    # 두면 낮은 z 를 쓰는 검사가 전부 잘려서 무엇을 보는 검사인지 흐려진다.
+    # 바닥을 보는 검사는 arm.z_floor 를 직접 정하거나 z_floor= 를 넘긴다.
+    kw.setdefault("z_floor", None)
     arm = MagicianE6("192.168.5.1", auto_connect=False, quiet=True, _sock=sock, **kw)
     return arm, sock
 
@@ -1089,3 +1093,15 @@ def test_sync_is_not_used_anywhere():
     # 설명 문구에도 'Sync()' 가 나오므로, **보내는 자리**만 본다.
     sends = re.findall(r'_(?:call|move|send)\(\s*f?"Sync', src)
     assert sends == [], f"Sync 를 전송하는 자리가 있다: {sends}"
+
+
+def test_default_floor_is_the_measured_value():
+    """기본 바닥은 **실측값**이어야 한다 (2026-12-16 국립부산과학관 설치기).
+
+    0.3.0/0.3.1 은 측정 전이라 0.0 이었는데, 그 설치기에서는 0 이 책상을 87mm
+    파고드는 값이다. 기본값이 다시 0 으로 돌아가면 그 자리에서 사고가 난다.
+    """
+    from dobotkit.arm.magiciane6 import Z_FLOOR_MEASURED
+    assert Z_FLOOR_MEASURED == 87.0
+    arm = MagicianE6("192.168.5.1", auto_connect=False, quiet=True, _sock=FakeSock())
+    assert arm.z_floor == 87.0
