@@ -436,13 +436,52 @@ def test_z_floor_auto_picks_suction_floor():
 
 
 def test_z_floor_auto_picks_gripper_floor():
+    """집게 바닥은 -50 이다.
+
+    ★ 2026-12-16 에 0.0 에서 내렸다. 이 테스트는 원래 "집게인데 -40 을 통과시켰다"
+    고 단언했는데, **그 단언이 틀렸다.** A2 틱택토는 집게로 -47 까지 내려가야 블록을
+    집고, h1_1대_집게_카메라자리 는 -17 이다. 집게 0 은 M1 리그(매트 위)에서 잰
+    값 하나였을 뿐인데 그것을 모든 집게에 일반화해서, 두 수업을 막고 있었다.
+    """
     c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
                             "Magician.GetEndEffectorType": {"type": 2}})
     arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
-    arm.move_to(230, 0, -40, wait=False)           # 집게 작업면 아래 → 잘려야 한다
+    arm.move_to(230, 0, -40, wait=False)           # 집게로 블록 집는 높이 → 통과해야 한다
     _, p = c.find_call("Magician.SetPTPCmd")
-    assert p["z"] == 0.0, "집게인데 -40 을 통과시켰다 — 책상을 민다"
-    assert arm.z_floor == 0.0
+    assert p["z"] == -40.0, "집게 -40 이 잘렸다 — A2 틱택토가 블록을 못 집는다"
+    assert arm.z_floor == -50.0
+
+
+def test_gripper_floor_still_blocks_runaway_descent():
+    """바닥의 진짜 목적은 **파고드는 것**을 막는 것이다 — 그건 -50 에서도 막힌다."""
+    c = FakeClient(results={"Magician.SetPTPCmd": {"queuedCmdIndex": 1},
+                            "Magician.GetEndEffectorType": {"type": 2}})
+    arm = MagicianLite(port="COM8", auto_connect=False, _client=c)
+    arm.move_to(230, 0, -200, wait=False)
+    _, p = c.find_call("Magician.SetPTPCmd")
+    assert p["z"] == -50.0, "제스처 조종이 -200 까지 파고드는 것을 못 막았다"
+
+
+def test_floor_is_deep_enough_for_every_lesson_pick_height():
+    """수업 예제가 쓰는 집는 높이가 바닥보다 얕아야 한다.
+
+    ★ 이 검사가 없어서 A2 틱택토가 현장에서 막혔다(예제 -47 vs 바닥 0). 예제의
+    집는 높이는 **그 리그에서 잰 값**이므로, 라이브러리 기본 바닥이 그보다 얕으면
+    수업이 통째로 죽는다. 새 리그·새 예제가 생기면 여기 값을 더해라.
+    """
+    from dobotkit.arm.magicianlite import Z_FLOOR_BY_TOOL
+    SUCTION, GRIPPER = 1, 2
+    # (수업, 공구, 그 리그에서 잰 집는 높이)
+    LESSON_PICK_Z = [
+        ("a2_카메라_틱택토", GRIPPER, -47.0),
+        ("h1_1대_집게_카메라자리", GRIPPER, -17.0),
+        ("h1_1대_흡착_카메라자리", SUCTION, -47.0),
+        ("M1 픽앤플레이스(매트 위)", GRIPPER, 0.0),
+    ]
+    for lesson, tool, pick_z in LESSON_PICK_Z:
+        floor = Z_FLOOR_BY_TOOL[tool]
+        assert pick_z >= floor, (
+            f"{lesson} 는 z={pick_z} 로 내려가야 하는데 바닥이 {floor} 다 — 잘려서 못 집는다")
 
 
 def test_z_floor_auto_falls_back_safely_when_tool_unreadable():
